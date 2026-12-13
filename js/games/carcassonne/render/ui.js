@@ -1,7 +1,17 @@
+import { playTurnChime } from '../../../core/audio.js';
+import {
+  createColorSwatchPicker,
+  getPreferredColorIndex,
+  PLAYER_PALETTE,
+  setPreferredColorIndex,
+} from '../../../core/palette.js';
+import { MultiplayerClient } from '../../../net/multiplayer.js';
+import { exportStateJSON, hasAutosave, importStateJSON, loadAutosave, saveAutosave } from '../../../storage/persistence.js';
 import { EXPANSION_META, getTotalTileCount, TILE_ABBEY } from '../data/catalog.js';
 import { rotateAnchor } from '../data/tile-helpers.js';
 import { getLegalPlacements, getTile } from '../engine/board.js';
 import { stepBot } from '../engine/bot.js';
+import { executeValidatedAction, getActiveSeatIndex } from '../engine/mp-dispatch.js';
 import {
   autoAdvanceIfNoActions,
   buildTowerFloor,
@@ -14,6 +24,7 @@ import {
   getDragonMoves,
   getLegalActionsForCurrentPhase,
   getLegalFigureActions,
+  getMaxPlayersForCarcassonne,
   getTowerCaptureTargets,
   getWagonMoveTargets,
   moveDragonStep,
@@ -24,29 +35,26 @@ import {
   placeBarn,
   placeFigure,
   placeTile,
-  PLAYER_PALETTE,
   ransomPrisoner,
   recallAbbot,
   resolveArrowBonus,
+  sanitizeStateForNetwork,
   serializeState,
   skipFigureAction,
 } from '../engine/rules.js';
-import {
-  executeValidatedAction,
-  getActiveSeatIndex,
-  MultiplayerClient,
-  playTurnChime,
-} from '../net/multiplayer.js';
-import { exportStateJSON, hasAutosave, importStateJSON, loadAutosave, saveAutosave } from '../storage/persistence.js';
 import { getCachedTileCanvas, TILE_PX_SIZE } from './ascii-shader.js';
 import { BoardViewport } from './viewport.js';
 
-export class GameUI {
-  constructor() {
+export class CarcassonneUI {
+  constructor(opts = {}) {
+    this.onBackToHub = opts.onBackToHub || null;
     this.mode = 'local'; // 'local' | 'host' | 'join'
+    const prefColor = getPreferredColorIndex();
+    const p1Color = prefColor !== null ? prefColor : 0;
+    const p2Color = p1Color === 1 ? 0 : 1;
     this.setupPlayers = [
-      { name: 'Player 1', isBot: false, colorIndex: 0 },
-      { name: 'Bot 2', isBot: true, colorIndex: 1 },
+      { name: 'Player 1', isBot: false, colorIndex: p1Color },
+      { name: 'Bot 2', isBot: true, colorIndex: p2Color },
     ];
     this.setupExpansions = {
       abbot: true,
@@ -70,6 +78,8 @@ export class GameUI {
     this.muted = false;
     this.lastActiveSeat = -1;
     this.activeDrawerTab = null;
+    this._keyHandler = null;
+    this._destroyed = false;
 
     this.viewport = new BoardViewport(document.getElementById('board-canvas'), {
       onPlaceTile: (x, y, rot) => this.handlePlaceTile(x, y, rot),
@@ -83,21 +93,22 @@ export class GameUI {
       },
     });
 
-    this.mp = new MultiplayerClient({
+    this.mp = opts.mpClient || new MultiplayerClient({});
+    this.mp.callbacks = {
       onLobbyUpdate: (lobby) => this._handleLobbyUpdate(lobby),
       onConnectionChange: (ok) => this._updateConnectionBadge(ok),
       onHostReceiveAction: async (item) => {
         if (!this.state) return;
         const ok = executeValidatedAction(this.state, item.seatIndex, item.action);
         if (ok) {
-          await this.mp.pushState(this.state, item.seq);
-          saveAutosave(this.state);
+          await this.mp.pushState({ state: sanitizeStateForNetwork(this.state) }, item.seq);
+          saveAutosave(this.state, 'carcassonne');
           this.refreshUI();
         }
       },
-      onRemoteState: (rawState, status) => {
-        if (status !== 'PLAYING' || !rawState) return;
-        const liveState = deserializeState(rawState);
+      onRemoteState: (data, status) => {
+        if (status !== 'PLAYING' || !data.state) return;
+        const liveState = deserializeState(data.state);
         if (document.getElementById('game-screen').style.display === 'none') {
           this.startMatch(liveState, true);
         } else {
@@ -105,51 +116,26 @@ export class GameUI {
           this.refreshUI();
         }
       },
-    });
+    };
 
     this._initSetupScreen();
     this._initGameControls();
-    this._initBootstrapRouting();
+    if (opts.prejoinedLobby) {
+      this._enterLobbyView();
+    } else {
+      this.mp.fetchServerInfo();
+    }
   }
 
-  async _initBootstrapRouting() {
-    await this.mp.fetchServerInfo();
-    const params = new URLSearchParams(window.location.search);
-    const roomParam = params.get('room');
-    const savedSession = this.mp.loadSession();
-
-    if (roomParam) {
-      const code = roomParam.trim().toUpperCase();
-      document.getElementById('input-join-code').value = code;
-      this._setSetupMode('join');
-      // Auto-reconnect if session matches this room
-      if (savedSession && savedSession.roomCode === code && savedSession.clientToken) {
-        try {
-          await this.mp.joinRoom(code, savedSession.name || 'Player', savedSession.clientToken);
-          this._enterLobbyView();
-        } catch {
-          // Wait for manual join
-        }
-      } else {
-        // Auto-join immediately as Guest
-        try {
-          const guestName = document.getElementById('input-join-name').value.trim() || 'Guest';
-          await this.mp.joinRoom(code, guestName);
-          this._enterLobbyView();
-        } catch (err) {
-          document.getElementById('join-error').textContent = err.message;
-        }
-      }
-      return;
-    }
-
-    if (savedSession && savedSession.roomCode && savedSession.clientToken) {
-      try {
-        await this.mp.joinRoom(savedSession.roomCode, savedSession.name || 'Player', savedSession.clientToken);
-        this._enterLobbyView();
-      } catch {
-        this.mp.clearSession();
-      }
+  destroy() {
+    this._destroyed = true;
+    if (this.botTimer) clearTimeout(this.botTimer);
+    if (this.autoSkipTimer) clearTimeout(this.autoSkipTimer);
+    this.mp.stopPolling();
+    this.viewport.stopLoop();
+    if (this._keyHandler) {
+      window.removeEventListener('keydown', this._keyHandler);
+      this._keyHandler = null;
     }
   }
 
@@ -182,7 +168,7 @@ export class GameUI {
     }
     try {
       const hostName = this.setupPlayers[0]?.name || 'Host';
-      await this.mp.createRoom(hostName);
+      await this.mp.createRoom(hostName, 'carcassonne');
       this._enterLobbyView();
     } catch (err) {
       alert(`Failed to create room: ${err.message}`);
@@ -215,8 +201,20 @@ export class GameUI {
     this.mp.role = null;
     document.getElementById('player-list').style.display = 'flex';
     document.getElementById('btn-add-player').parentElement.style.display = 'flex';
-    document.getElementById('local-players-panel').querySelector('.panel-title').textContent = 'PLAYERS (2–6)';
+    this._updatePlayerLimitLabel();
     this._setSetupMode('local');
+  }
+
+  _updatePlayerLimitLabel() {
+    const maxP = getMaxPlayersForCarcassonne(this.setupExpansions);
+    const titleEl = document.getElementById('local-players-panel').querySelector('.panel-title');
+    if (this.mp.roomCode) {
+      titleEl.textContent = 'MATCH OPTIONS';
+    } else {
+      titleEl.textContent = maxP === 6
+        ? 'PLAYERS (2–6 · 6th player unlocked by Inns & Cathedrals)'
+        : 'PLAYERS (2–5 · Enable Inns & Cathedrals for 6p)';
+    }
   }
 
   _handleLobbyUpdate(lobby) {
@@ -274,6 +272,24 @@ export class GameUI {
           }
         });
         row.append(dot, colorBox, nameInput);
+
+        if (isMine || (isHost && (s.isBot || !s.claimed))) {
+          const swatch = createColorSwatchPicker({
+            selectedIndex: s.colorIndex,
+            players: lobby.seats,
+            selfIndex: s.seatIndex,
+            allowSwap: isHost,
+            onSelect: (newColorIdx) => {
+              if (isMine) setPreferredColorIndex(newColorIdx);
+              if (isHost) {
+                this.mp.updateLobby({ seatUpdate: { seatIndex: s.seatIndex, colorIndex: newColorIdx } });
+              } else {
+                this.mp.updateLobby({ colorIndex: newColorIdx });
+              }
+            },
+          });
+          row.appendChild(swatch);
+        }
       } else {
         const label = document.createElement('span');
         label.style.flex = '1';
@@ -333,7 +349,8 @@ export class GameUI {
 
     document.getElementById('btn-lobby-add-seat').addEventListener('click', () => {
       if (this.mp.lobby) {
-        this.mp.updateLobby({ seatCount: Math.min(6, this.mp.lobby.seats.length + 1) });
+        const maxP = getMaxPlayersForCarcassonne(this.setupExpansions);
+        this.mp.updateLobby({ seatCount: Math.min(maxP, this.mp.lobby.seats.length + 1) });
       }
     });
     document.getElementById('btn-lobby-rem-seat').addEventListener('click', () => {
@@ -343,9 +360,15 @@ export class GameUI {
     });
 
     document.getElementById('btn-add-player').addEventListener('click', () => {
-      if (this.setupPlayers.length >= 6) return;
+      const maxP = getMaxPlayersForCarcassonne(this.setupExpansions);
+      if (this.setupPlayers.length >= maxP) return;
       const idx = this.setupPlayers.length;
-      this.setupPlayers.push({ name: `Bot ${idx + 1}`, isBot: true, colorIndex: idx });
+      const used = new Set(this.setupPlayers.map((p) => p.colorIndex));
+      let nextColor = 0;
+      for (const pal of PLAYER_PALETTE) {
+        if (!used.has(pal.index)) { nextColor = pal.index; break; }
+      }
+      this.setupPlayers.push({ name: `Bot ${idx + 1}`, isBot: true, colorIndex: nextColor });
       this._renderSetupPlayers();
     });
 
@@ -374,7 +397,7 @@ export class GameUI {
           expansions: { ...this.setupExpansions },
           options,
         });
-        await this.mp.startMatch(gameState);
+        await this.mp.startMatch({ state: sanitizeStateForNetwork(gameState) });
         this.startMatch(gameState, true);
       } else {
         const config = {
@@ -388,12 +411,14 @@ export class GameUI {
     });
 
     const resumeBtn = document.getElementById('btn-resume-save');
-    if (hasAutosave()) {
+    if (hasAutosave('carcassonne')) {
       resumeBtn.style.display = 'inline-block';
       resumeBtn.addEventListener('click', () => {
-        const saved = loadAutosave();
+        const saved = loadAutosave('carcassonne');
         if (saved) this.startMatch(saved, false);
       });
+    } else {
+      resumeBtn.style.display = 'none';
     }
 
     document.getElementById('input-import-json').addEventListener('change', async (e) => {
@@ -401,12 +426,13 @@ export class GameUI {
       if (!file) return;
       try {
         const text = await file.text();
-        const loaded = importStateJSON(text);
+        const loaded = importStateJSON(text, 'carcassonne');
         this.startMatch(loaded, false);
       } catch (err) {
         alert(`Failed to import save: ${err.message}`);
       }
     });
+    this._updatePlayerLimitLabel();
   }
 
   async _shareOrCopyUrl(url, btnId) {
@@ -446,7 +472,7 @@ export class GameUI {
   _renderSetupPlayers() {
     const list = document.getElementById('player-list');
     list.innerHTML = '';
-    this.setupPlayers.forEach((p) => {
+    this.setupPlayers.forEach((p, selfIdx) => {
       const pal = PLAYER_PALETTE[p.colorIndex % PLAYER_PALETTE.length];
       const row = document.createElement('div');
       row.className = 'player-row';
@@ -468,7 +494,22 @@ export class GameUI {
         toggle.textContent = p.isBot ? 'AI Bot' : 'Human';
       });
 
-      row.append(dot, input, toggle);
+      const swatch = createColorSwatchPicker({
+        selectedIndex: p.colorIndex,
+        players: this.setupPlayers,
+        selfIndex: selfIdx,
+        allowSwap: true,
+        onSelect: (newIdx, otherIdx) => {
+          if (otherIdx !== -1) {
+            this.setupPlayers[otherIdx].colorIndex = p.colorIndex;
+          }
+          p.colorIndex = newIdx;
+          if (selfIdx === 0) setPreferredColorIndex(newIdx);
+          this._renderSetupPlayers();
+        },
+      });
+
+      row.append(dot, input, toggle, swatch);
       list.appendChild(row);
     });
   }
@@ -488,6 +529,16 @@ export class GameUI {
       cb.disabled = readOnly;
       cb.addEventListener('change', () => {
         this.setupExpansions[meta.key] = cb.checked;
+        // Enforce 5-player cap if Inns & Cathedrals is unchecked (REQ-CARC-001)
+        const maxP = getMaxPlayersForCarcassonne(this.setupExpansions);
+        if (this.setupPlayers.length > maxP) {
+          this.setupPlayers.length = maxP;
+          this._renderSetupPlayers();
+        }
+        if (this.mp.roomCode && this.mp.role === 'host' && this.mp.lobby && this.mp.lobby.seats.length > maxP) {
+          this.mp.updateLobby({ seatCount: maxP });
+        }
+        this._updatePlayerLimitLabel();
         this._updateTileCounter();
         this._syncHostConfigToServer();
       });
@@ -552,9 +603,16 @@ export class GameUI {
 
     document.getElementById('btn-undo').addEventListener('click', () => this.undoTurn());
     document.getElementById('btn-export').addEventListener('click', () => {
-      if (this.state) exportStateJSON(this.state);
+      if (this.state) exportStateJSON(this.state, 'carcassonne');
     });
     document.getElementById('btn-new-setup').addEventListener('click', () => this.exitToMenu());
+    const backHubBtn = document.getElementById('btn-back-hub');
+    if (backHubBtn) {
+      backHubBtn.onclick = () => {
+        this.destroy();
+        if (this.onBackToHub) this.onBackToHub();
+      };
+    }
 
     // Mobile drawer tabs
     document.getElementById('btn-mob-scores').addEventListener('click', () => this.openMobileDrawer('scores'));
@@ -562,7 +620,7 @@ export class GameUI {
     document.getElementById('btn-mob-menu').addEventListener('click', () => this.openMobileDrawer('menu'));
     document.getElementById('btn-close-drawer').addEventListener('click', () => this.closeMobileDrawer());
 
-    window.addEventListener('keydown', (e) => {
+    this._keyHandler = (e) => {
       if (!this.state || document.getElementById('game-screen').style.display === 'none') return;
       if (e.target && (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA')) return;
 
@@ -596,7 +654,8 @@ export class GameUI {
           this.slotActions[idx]();
         }
       }
-    });
+    };
+    window.addEventListener('keydown', this._keyHandler);
   }
 
   toggleGlow() {
@@ -658,8 +717,8 @@ export class GameUI {
         if (executeValidatedAction(this.state, 0, { type, payload })) {
           this.activeRot = 0;
           this.abbeyMode = false;
-          saveAutosave(this.state);
-          this.mp.pushState(this.state, this.mp.lastSeq);
+          saveAutosave(this.state, 'carcassonne');
+          this.mp.pushState({ state: sanitizeStateForNetwork(this.state) }, this.mp.lastSeq);
           this.refreshUI();
         }
       } else {
@@ -723,7 +782,7 @@ export class GameUI {
     }
     if (this.state.phase === PHASES.PLACE_TILE) {
       this.turnSnapshot = serializeState(this.state);
-      saveAutosave(this.state);
+      saveAutosave(this.state, 'carcassonne');
     }
     this.refreshUI();
     this._scheduleAutoSkipOrBot();
@@ -764,7 +823,7 @@ export class GameUI {
     if (!activePlayer?.isBot) {
       if (this.state.phase === PHASES.PLACE_TILE) {
         this.turnSnapshot = serializeState(this.state);
-        saveAutosave(this.state);
+        saveAutosave(this.state, 'carcassonne');
       }
       return;
     }
@@ -1214,7 +1273,7 @@ export class GameUI {
       const expBtn = document.createElement('button');
       expBtn.className = 'btn';
       expBtn.textContent = 'Export JSON Save';
-      expBtn.addEventListener('click', () => exportStateJSON(this.state));
+      expBtn.addEventListener('click', () => exportStateJSON(this.state, 'carcassonne'));
 
       const exitBtn = document.createElement('button');
       exitBtn.className = 'btn';

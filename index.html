@@ -3,14 +3,62 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
-  <title>Carcassonne ASCII — Offline &amp; Self-Hosted Browser Edition</title>
+  <title>ASCII Gamebox — Offline &amp; Self-Hosted Party Platform</title>
   <link rel="icon" href="data:," />
   <link rel="stylesheet" href="css/terminal.css" />
+  <link rel="stylesheet" href="css/saboteur.css" />
 </head>
 <body>
-  <!-- Setup Screen -->
-  <div id="setup-screen" class="setup-screen">
+  <!-- ASCII Gamebox Hub Screen -->
+  <div id="hub-screen" class="setup-screen">
     <div class="setup-container">
+      <header class="setup-header">
+        <pre class="ascii-logo">
+  ___   ____   ___  ____  ____     ___   __   _  _  ____  ____   __  _  _
+ / _ \ / ___) / __)(_  _)(_  _)   / __) / _\ ( \/ )(  __)(  _ \ /  \( \/ )
+/ /_\ \\___ \( (__  _)(_  _)(_   ( (_ \/    \/ \/ \ ) _)  ) _ ((  O ))  (
+\_/ \_/(____/ \___)(____)(____)   \___/\_/\_/\_)(_/(____)(____/ \__/(_/\_)
+        </pre>
+        <p class="subtitle">MULTI-GAME COLORED ASCII PLATFORM · LOCAL, LAN &amp; REMOTE · DESKTOP &amp; MOBILE</p>
+      </header>
+
+      <div class="hub-join-bar panel">
+        <div class="panel-title">JOIN ANY ROOM BY CODE</div>
+        <div class="join-grid">
+          <input id="hub-join-code" type="text" maxlength="8" placeholder="Room Code (e.g. K7M4P)" style="text-transform:uppercase;" />
+          <input id="hub-join-name" type="text" maxlength="24" value="Guest" placeholder="Your Name" />
+          <button id="hub-join-btn" class="btn btn-primary">▶ JOIN ROOM</button>
+        </div>
+        <div id="hub-join-error" class="error-text"></div>
+      </div>
+
+      <div class="hub-cards">
+        <div id="hub-pick-carc" class="hub-card panel">
+          <pre id="hub-art-carc" class="hub-emblem"></pre>
+          <h3>CARCASSONNE</h3>
+          <p class="hub-meta">Tile-Laying Strategy · 2–6 Players · 7 Expansions + Abbot</p>
+          <button class="btn btn-primary" style="width:100%;">▶ PLAY CARCASSONNE</button>
+        </div>
+        <div id="hub-pick-sab" class="hub-card panel">
+          <pre id="hub-art-sab" class="hub-emblem"></pre>
+          <h3>SABOTEUR</h3>
+          <p class="hub-meta">Hidden-Role Tunnel Deduction · 3–10 Players (2–12 w/ Saboteur 2)</p>
+          <button class="btn btn-accent" style="width:100%;">▶ PLAY SABOTEUR</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Saboteur Root Container -->
+  <div id="saboteur-root" style="display:none;"></div>
+
+  <!-- Carcassonne Setup Screen -->
+  <div id="setup-screen" class="setup-screen" style="display:none;">
+    <div class="setup-container">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
+        <button id="btn-back-hub" class="btn btn-sm">← Back to Gamebox Hub</button>
+        <span style="color:var(--gold);font-weight:bold;">CARCASSONNE ASCII</span>
+      </div>
       <header class="setup-header">
         <pre class="ascii-logo">
   ___   __   ____   ___   __   ____  ____   __   __ _  __ _  ____

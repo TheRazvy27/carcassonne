@@ -1,63 +1,62 @@
-import { deserializeState, serializeState } from '../engine/rules.js';
+import { deserializeState, serializeState } from '../games/carcassonne/engine/rules.js';
 
-export const AUTOSAVE_KEY = 'carcassonne_ascii_autosave_v1';
+export const AUTOSAVE_KEYS = {
+  carcassonne: 'carcassonne_ascii_autosave_v1',
+  saboteur: 'saboteur_ascii_autosave_v1',
+};
 
-/**
- * Save GameState to localStorage.
- */
-export function saveAutosave(state) {
+export function saveAutosave(state, gameId = 'carcassonne') {
   try {
-    const json = JSON.stringify(serializeState(state));
-    localStorage.setItem(AUTOSAVE_KEY, json);
+    const key = AUTOSAVE_KEYS[gameId] || AUTOSAVE_KEYS.carcassonne;
+    const payload = gameId === 'carcassonne' ? serializeState(state) : state;
+    localStorage.setItem(key, JSON.stringify(payload));
     return true;
   } catch {
     return false;
   }
 }
 
-/**
- * Load GameState from localStorage, or null if absent/invalid.
- */
-export function loadAutosave() {
+export function loadAutosave(gameId = 'carcassonne') {
   try {
-    const raw = localStorage.getItem(AUTOSAVE_KEY);
+    const key = AUTOSAVE_KEYS[gameId] || AUTOSAVE_KEYS.carcassonne;
+    const raw = localStorage.getItem(key);
     if (!raw) return null;
     const parsed = JSON.parse(raw);
-    if (!parsed || !parsed.board || !parsed.players) return null;
-    return deserializeState(parsed);
+    if (!parsed) return null;
+    if (gameId === 'carcassonne') {
+      if (!parsed.board || !parsed.players) return null;
+      return deserializeState(parsed);
+    }
+    return parsed;
   } catch {
     return null;
   }
 }
 
-export function hasAutosave() {
+export function hasAutosave(gameId = 'carcassonne') {
   try {
-    return Boolean(localStorage.getItem(AUTOSAVE_KEY));
+    const key = AUTOSAVE_KEYS[gameId] || AUTOSAVE_KEYS.carcassonne;
+    return Boolean(localStorage.getItem(key));
   } catch {
     return false;
   }
 }
 
-/**
- * Export GameState as a downloadable .json file.
- */
-export function exportStateJSON(state) {
-  const json = JSON.stringify(serializeState(state), null, 2);
+export function exportStateJSON(state, prefix = 'carcassonne') {
+  const payload = prefix === 'carcassonne' ? serializeState(state) : state;
+  const json = JSON.stringify(payload, null, 2);
   const blob = new Blob([json], { type: 'application/json' });
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = url;
-  a.download = `carcassonne-turn-${state.turn}-${state.seed}.json`;
+  a.download = `${prefix}-save-${Date.now()}.json`;
   document.body.appendChild(a);
   a.click();
   document.body.removeChild(a);
   URL.revokeObjectURL(url);
 }
 
-/**
- * Parse an imported JSON string into a live GameState.
- */
-export function importStateJSON(jsonText) {
+export function importStateJSON(jsonText, gameId = 'carcassonne') {
   const parsed = JSON.parse(jsonText);
-  return deserializeState(parsed);
+  return gameId === 'carcassonne' ? deserializeState(parsed) : parsed;
 }

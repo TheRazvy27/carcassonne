@@ -143,6 +143,61 @@ class ServerMultiplayerTests(unittest.TestCase):
         self.assertEqual(guest_sync["state"]["mainDeck"], [])
         self.assertEqual(guest_sync["state"]["remainingMain"], 70)
 
+    def test_saboteur_multi_game_and_private_state_isolation(self):
+        # 1. Host creates a Saboteur room
+        status, _, raw = self._req("/api/rooms", method="POST", body={"name": "HostA", "gameId": "saboteur"})
+        self.assertEqual(status, 201)
+        created = json.loads(raw)
+        code = created["roomCode"]
+        host_token = created["hostToken"]
+        self.assertEqual(created["gameId"], "saboteur")
+
+        # 2. Guest joins seat 1
+        _, _, raw = self._req(f"/api/rooms/{code}/join", method="POST", body={"name": "GuestB"})
+        joined = json.loads(raw)
+        guest_token = joined["clientToken"]
+        self.assertEqual(joined["gameId"], "saboteur")
+        self.assertEqual(joined["seatIndex"], 1)
+
+        # 3. Host starts match with split publicState + privateBySeat
+        pub = {"gameId": "saboteur", "round": 1, "phase": "PLAY_TURN", "players": [{"id": 0}, {"id": 1}]}
+        priv = {
+            "0": {"seatIndex": 0, "role": "SABOTEUR", "hand": ["S1-D01"], "knownGoals": {"0": "GOLD"}},
+            "1": {"seatIndex": 1, "role": "MINER", "hand": ["S1-P01"], "knownGoals": {}},
+        }
+        _, _, raw = self._req(
+            f"/api/rooms/{code}/start",
+            method="POST",
+            body={"clientToken": host_token, "publicState": pub, "privateBySeat": priv},
+        )
+        self.assertEqual(json.loads(raw)["version"], 1)
+
+        # 4. Spectator joins (seat 2 open -> wait, Saboteur starts with 3 seats! Fill seat 2 first, then Spectator)
+        _, _, raw = self._req(f"/api/rooms/{code}/join", method="POST", body={"name": "GuestC"})
+        _, _, raw = self._req(f"/api/rooms/{code}/join", method="POST", body={"name": "SpecD"})
+        spec = json.loads(raw)
+        self.assertEqual(spec["role"], "spectator")
+        spec_token = spec["clientToken"]
+
+        # 5. Verify strict per-seat privateState filtering on /sync
+        _, _, raw0 = self._req(f"/api/rooms/{code}/sync?token={host_token}&sinceVersion=0")
+        s0 = json.loads(raw0)
+        self.assertEqual(s0["privateState"]["role"], "SABOTEUR")
+        self.assertEqual(s0["privateState"]["knownGoals"], {"0": "GOLD"})
+        self.assertNotIn("privateBySeat", s0)
+
+        _, _, raw1 = self._req(f"/api/rooms/{code}/sync?token={guest_token}&sinceVersion=0")
+        s1 = json.loads(raw1)
+        self.assertEqual(s1["privateState"]["role"], "MINER")
+        self.assertEqual(s1["privateState"]["hand"], ["S1-P01"])
+        self.assertEqual(s1["privateState"]["knownGoals"], {})
+        self.assertNotIn("privateBySeat", s1)
+
+        _, _, raw_sp = self._req(f"/api/rooms/{code}/sync?token={spec_token}&sinceVersion=0")
+        ssp = json.loads(raw_sp)
+        self.assertIsNone(ssp["privateState"])
+        self.assertNotIn("privateBySeat", ssp)
+
 
 if __name__ == "__main__":
     unittest.main()

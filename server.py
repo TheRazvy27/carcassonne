@@ -39,8 +39,10 @@ PLAYER_COLORS = [
     {"name": "Blue", "color": "#38bdf8", "colorIndex": 1},
     {"name": "Green", "color": "#4ade80", "colorIndex": 2},
     {"name": "Yellow", "color": "#facc15", "colorIndex": 3},
-    {"name": "Purple", "color": "#e879f9", "colorIndex": 4},
+    {"name": "Pink", "color": "#e879f9", "colorIndex": 4},
     {"name": "White", "color": "#f8fafc", "colorIndex": 5},
+    {"name": "Orange", "color": "#fb923c", "colorIndex": 6},
+    {"name": "Teal", "color": "#2dd4bf", "colorIndex": 7},
 ]
 
 
@@ -87,6 +89,7 @@ def sanitize_lobby(room):
         })
     return {
         "roomCode": room["roomCode"],
+        "gameId": room.get("gameId", "carcassonne"),
         "status": room["status"],
         "config": room["config"],
         "seats": seats,
@@ -198,24 +201,23 @@ class CarcassonneHandler(http.server.SimpleHTTPRequestHandler):
 
     def handle_create_room(self, body):
         host_name = str(body.get("name") or "Host").strip()[:24] or "Host"
+        game_id = str(body.get("gameId") or "carcassonne").strip().lower()
+        if game_id not in ("carcassonne", "saboteur"):
+            game_id = "carcassonne"
+
         with ROOMS_LOCK:
             cleanup_expired_rooms()
             code = make_room_code()
             host_token = secrets.token_urlsafe(16)
             now = time.time()
-            room = {
-                "roomCode": code,
-                "hostToken": host_token,
-                "status": "LOBBY",
-                "createdAt": now,
-                "lastActivity": now,
-                "version": 0,
-                "nextSeq": 1,
-                "lastProcessedSeq": 0,
-                "state": None,
-                "actionQueue": [],
-                "spectators": [],
-                "config": {
+            default_config = (
+                {
+                    "seed": "",
+                    "saboteur2": False,
+                    "privacyCurtain": False,
+                }
+                if game_id == "saboteur"
+                else {
                     "seed": "",
                     "expansions": {
                         "abbot": True,
@@ -231,33 +233,63 @@ class CarcassonneHandler(http.server.SimpleHTTPRequestHandler):
                         "showLegalHints": True,
                         "enableFarmers": True,
                     },
+                }
+            )
+            default_seats = [
+                {
+                    "seatIndex": 0,
+                    "name": host_name,
+                    "colorIndex": 0,
+                    "isBot": False,
+                    "claimed": True,
+                    "clientToken": host_token,
+                    "lastSeen": now,
                 },
-                "seats": [
-                    {
-                        "seatIndex": 0,
-                        "name": host_name,
-                        "colorIndex": 0,
-                        "isBot": False,
-                        "claimed": True,
-                        "clientToken": host_token,
-                        "lastSeen": now,
-                    },
-                    {
-                        "seatIndex": 1,
-                        "name": "Player 2",
-                        "colorIndex": 1,
-                        "isBot": False,
-                        "claimed": False,
-                        "clientToken": None,
-                        "lastSeen": 0,
-                    },
-                ],
+                {
+                    "seatIndex": 1,
+                    "name": "Player 2",
+                    "colorIndex": 1,
+                    "isBot": False,
+                    "claimed": False,
+                    "clientToken": None,
+                    "lastSeen": 0,
+                },
+            ]
+            if game_id == "saboteur":
+                default_seats.append({
+                    "seatIndex": 2,
+                    "name": "Player 3",
+                    "colorIndex": 2,
+                    "isBot": False,
+                    "claimed": False,
+                    "clientToken": None,
+                    "lastSeen": 0,
+                })
+
+            room = {
+                "roomCode": code,
+                "gameId": game_id,
+                "hostToken": host_token,
+                "status": "LOBBY",
+                "createdAt": now,
+                "lastActivity": now,
+                "version": 0,
+                "nextSeq": 1,
+                "lastProcessedSeq": 0,
+                "state": None,
+                "publicState": None,
+                "privateBySeat": None,
+                "actionQueue": [],
+                "spectators": [],
+                "config": default_config,
+                "seats": default_seats,
             }
             ROOMS[code] = room
             lobby = sanitize_lobby(room)
 
         self.send_json(201, {
             "roomCode": code,
+            "gameId": game_id,
             "hostToken": host_token,
             "clientToken": host_token,
             "seatIndex": 0,
@@ -290,6 +322,7 @@ class CarcassonneHandler(http.server.SimpleHTTPRequestHandler):
                                 sp["lastSeen"] = now
                     self.send_json(200, {
                         "roomCode": code,
+                        "gameId": room.get("gameId", "carcassonne"),
                         "clientToken": reconnect_token,
                         "seatIndex": existing["seatIndex"],
                         "role": existing["role"],
@@ -308,6 +341,7 @@ class CarcassonneHandler(http.server.SimpleHTTPRequestHandler):
                         seat["lastSeen"] = now
                         self.send_json(200, {
                             "roomCode": code,
+                            "gameId": room.get("gameId", "carcassonne"),
                             "clientToken": token,
                             "seatIndex": seat["seatIndex"],
                             "role": "guest",
@@ -320,6 +354,7 @@ class CarcassonneHandler(http.server.SimpleHTTPRequestHandler):
             room["spectators"].append({"clientToken": token, "name": name, "lastSeen": now})
             self.send_json(200, {
                 "roomCode": code,
+                "gameId": room.get("gameId", "carcassonne"),
                 "clientToken": token,
                 "seatIndex": -1,
                 "role": "spectator",
@@ -341,23 +376,34 @@ class CarcassonneHandler(http.server.SimpleHTTPRequestHandler):
             room["lastActivity"] = time.time()
 
             if caller["role"] == "host":
+                if "gameId" in body and room["status"] == "LOBBY":
+                    new_gid = str(body["gameId"]).strip().lower()
+                    if new_gid in ("carcassonne", "saboteur") and new_gid != room.get("gameId"):
+                        room["gameId"] = new_gid
                 if "config" in body and isinstance(body["config"], dict):
                     room["config"] = body["config"]
                 if "seatCount" in body:
-                    target_count = max(2, min(6, int(body["seatCount"])))
+                    max_allowed = 12 if room.get("gameId") == "saboteur" else 6
+                    target_count = max(2, min(max_allowed, int(body["seatCount"])))
                     while len(room["seats"]) < target_count:
                         idx = len(room["seats"])
                         room["seats"].append({
                             "seatIndex": idx,
                             "name": f"Player {idx + 1}",
-                            "colorIndex": idx,
+                            "colorIndex": idx % 8,
                             "isBot": False,
                             "claimed": False,
                             "clientToken": None,
                             "lastSeen": 0,
                         })
                     while len(room["seats"]) > target_count:
-                        room["seats"].pop()
+                        removed = room["seats"].pop()
+                        if removed.get("clientToken"):
+                            room["spectators"].append({
+                                "clientToken": removed["clientToken"],
+                                "name": removed["name"],
+                                "lastSeen": removed["lastSeen"],
+                            })
                 if "seatUpdate" in body and isinstance(body["seatUpdate"], dict):
                     su = body["seatUpdate"]
                     idx = int(su.get("seatIndex", -1))
@@ -376,27 +422,38 @@ class CarcassonneHandler(http.server.SimpleHTTPRequestHandler):
                         if "name" in su:
                             seat["name"] = str(su["name"])[:24]
                         if "colorIndex" in su:
-                            seat["colorIndex"] = int(su["colorIndex"]) % 6
+                            new_c = int(su["colorIndex"]) % 8
+                            # Swap if taken by another seat
+                            for other in room["seats"]:
+                                if other["seatIndex"] != idx and other["colorIndex"] == new_c:
+                                    other["colorIndex"] = seat["colorIndex"]
+                                    break
+                            seat["colorIndex"] = new_c
                         if su.get("kick") and idx > 0:
                             seat["claimed"] = False
                             seat["clientToken"] = None
                             seat["lastSeen"] = 0
                             seat["name"] = f"Player {idx + 1}"
             else:
-                # Guest can update their own name or colorIndex in lobby
+                # Guest can update their own name or unclaimed colorIndex in lobby
                 idx = caller["seatIndex"]
                 if 0 <= idx < len(room["seats"]):
                     seat = room["seats"][idx]
                     if "name" in body:
                         seat["name"] = str(body["name"])[:24]
                     if "colorIndex" in body:
-                        seat["colorIndex"] = int(body["colorIndex"]) % 6
+                        new_c = int(body["colorIndex"]) % 8
+                        taken = any(o["seatIndex"] != idx and o["colorIndex"] == new_c for o in room["seats"])
+                        if not taken:
+                            seat["colorIndex"] = new_c
 
             self.send_json(200, {"ok": True, "lobby": sanitize_lobby(room)})
 
     def handle_start(self, code, body):
         token = body.get("clientToken")
         state = body.get("state")
+        public_state = body.get("publicState")
+        private_by_seat = body.get("privateBySeat")
         with ROOMS_LOCK:
             room = ROOMS.get(code)
             if not room:
@@ -407,6 +464,8 @@ class CarcassonneHandler(http.server.SimpleHTTPRequestHandler):
                 return
             room["status"] = "PLAYING"
             room["state"] = state
+            room["publicState"] = public_state
+            room["privateBySeat"] = private_by_seat
             room["version"] = 1
             room["actionQueue"] = []
             room["lastActivity"] = time.time()
@@ -438,6 +497,8 @@ class CarcassonneHandler(http.server.SimpleHTTPRequestHandler):
     def handle_state(self, code, body):
         token = body.get("clientToken")
         state = body.get("state")
+        public_state = body.get("publicState")
+        private_by_seat = body.get("privateBySeat")
         last_seq = int(body.get("lastProcessedSeq", 0))
         with ROOMS_LOCK:
             room = ROOMS.get(code)
@@ -447,7 +508,14 @@ class CarcassonneHandler(http.server.SimpleHTTPRequestHandler):
             if token != room["hostToken"]:
                 self.send_json(403, {"error": "Only host can publish state"})
                 return
-            room["state"] = state
+            if public_state is not None:
+                room["publicState"] = public_state
+                room["privateBySeat"] = private_by_seat or {}
+                room["state"] = None
+            else:
+                room["state"] = state
+                room["publicState"] = None
+                room["privateBySeat"] = None
             room["version"] += 1
             room["lastActivity"] = time.time()
             if last_seq > room["lastProcessedSeq"]:
@@ -479,13 +547,20 @@ class CarcassonneHandler(http.server.SimpleHTTPRequestHandler):
             changed = room["version"] > since_version
             resp = {
                 "roomCode": code,
+                "gameId": room.get("gameId", "carcassonne"),
                 "status": room["status"],
                 "version": room["version"],
                 "changed": changed,
                 "lobby": sanitize_lobby(room),
             }
             if changed:
-                resp["state"] = room["state"]
+                if room.get("publicState") is not None:
+                    resp["publicState"] = room["publicState"]
+                    seat_idx = caller["seatIndex"] if caller else -1
+                    priv_map = room.get("privateBySeat") or {}
+                    resp["privateState"] = priv_map.get(str(seat_idx)) if seat_idx >= 0 else None
+                else:
+                    resp["state"] = room["state"]
             if caller and caller["role"] == "host":
                 resp["actions"] = [a for a in room["actionQueue"] if a["seq"] > since_seq]
 

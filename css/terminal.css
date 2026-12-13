@@ -575,6 +575,90 @@ input[type="text"] {
   gap: 6px;
 }
 
+/* Gamebox Hub & Color Swatches */
+.hub-join-bar {
+  margin-bottom: 16px;
+}
+
+.hub-cards {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 16px;
+}
+
+.hub-card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  cursor: pointer;
+  transition: border-color 0.15s, transform 0.15s;
+}
+
+.hub-card:hover {
+  border-color: var(--accent);
+  transform: translateY(-2px);
+}
+
+.hub-card h3 {
+  margin: 8px 0 4px;
+  color: var(--gold);
+  letter-spacing: 1px;
+}
+
+.hub-meta {
+  color: var(--muted);
+  font-size: 12px;
+  margin: 0 0 14px;
+  flex: 1;
+}
+
+.hub-emblem {
+  margin: 0;
+  padding: 10px 14px;
+  background: #04060a;
+  border: 1px solid #1e293b;
+  border-radius: 4px;
+  font-size: 12px;
+  line-height: 1.25;
+}
+
+.swatch-picker {
+  display: flex;
+  gap: 4px;
+  flex-wrap: wrap;
+  grid-column: 1 / -1;
+  margin-top: 2px;
+}
+
+.swatch-btn {
+  width: 24px;
+  height: 24px;
+  border-radius: 3px;
+  border: 2px solid transparent;
+  cursor: pointer;
+  font-family: var(--font);
+  font-size: 11px;
+  font-weight: bold;
+  color: #04060a;
+  padding: 0;
+}
+
+.swatch-btn.selected {
+  border-color: #ffffff;
+  box-shadow: 0 0 6px #ffffff;
+}
+
+.swatch-btn.taken {
+  opacity: 0.35;
+  cursor: not-allowed;
+}
+
+@media (max-width: 900px) {
+  .hub-cards {
+    grid-template-columns: 1fr;
+  }
+}
 /* Mobile-only elements (hidden on desktop) */
 .mobile-topbar,
 .mobile-dock,

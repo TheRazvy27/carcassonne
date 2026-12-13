@@ -1,6 +1,7 @@
 import { EDGE_DELTA } from '../data/tile-helpers.js';
 import { buildDecks, TILE_ABBEY, TILE_BY_ID } from '../data/catalog.js';
-import { hashSeed, shuffleArray } from './rng.js';
+import { hashSeed, shuffleArray } from '../../../core/rng.js';
+import { PLAYER_PALETTE } from '../../../core/palette.js';
 import {
   coordKey,
   getCornerFieldTiles,
@@ -38,14 +39,11 @@ export const PHASES = {
   GAME_OVER: 'GAME_OVER',
 };
 
-export const PLAYER_PALETTE = [
-  { name: 'Red', color: '#ff4d6d' },
-  { name: 'Blue', color: '#38bdf8' },
-  { name: 'Green', color: '#4ade80' },
-  { name: 'Yellow', color: '#facc15' },
-  { name: 'Purple', color: '#e879f9' },
-  { name: 'White', color: '#f8fafc' },
-];
+export { PLAYER_PALETTE };
+
+export function getMaxPlayersForCarcassonne(expansions) {
+  return expansions?.innsCathedrals ? 6 : 5;
+}
 
 const TOWER_SUPPLY_BY_PLAYERS = { 2: 10, 3: 9, 4: 7, 5: 6, 6: 5 };
 
@@ -67,12 +65,14 @@ export function createGameState(config) {
     anniversary20: Boolean(config.expansions?.anniversary20),
   };
 
-  const playerConfigs = config.players && config.players.length >= 2
+  const rawPlayers = config.players && config.players.length >= 2
     ? config.players
     : [
         { name: 'Player 1', isBot: false, colorIndex: 0 },
         { name: 'Bot 2', isBot: true, colorIndex: 1 },
       ];
+  const maxPlayers = getMaxPlayersForCarcassonne(expansions);
+  const playerConfigs = rawPlayers.slice(0, maxPlayers);
 
   const count = playerConfigs.length;
   const towerStart = expansions.tower ? (TOWER_SUPPLY_BY_PLAYERS[count] ?? 6) : 0;

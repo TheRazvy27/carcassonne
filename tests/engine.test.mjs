@@ -1,8 +1,8 @@
-import { EXPANSION_CATALOGS, getTotalTileCount, TILE_ABBEY, TILE_BY_ID } from '../js/data/catalog.js';
-import { PORTS, PORT_EDGE, expandCatalog } from '../js/data/tile-helpers.js';
-import { coordKey, getLegalPlacements, isPlacementLegal } from '../js/engine/board.js';
-import { stepBot } from '../js/engine/bot.js';
-import { traceFeature } from '../js/engine/graph.js';
+import { EXPANSION_CATALOGS, getTotalTileCount, TILE_ABBEY, TILE_BY_ID } from '../js/games/carcassonne/data/catalog.js';
+import { PORTS, PORT_EDGE, expandCatalog } from '../js/games/carcassonne/data/tile-helpers.js';
+import { coordKey, getLegalPlacements, isPlacementLegal } from '../js/games/carcassonne/engine/board.js';
+import { stepBot } from '../js/games/carcassonne/engine/bot.js';
+import { traceFeature } from '../js/games/carcassonne/engine/graph.js';
 import {
   autoAdvanceIfNoActions,
   buildTowerFloor,
@@ -15,6 +15,7 @@ import {
   getDragonMoves,
   getLegalActionsForCurrentPhase,
   getLegalFigureActions,
+  getMaxPlayersForCarcassonne,
   moveDragonStep,
   moveFairy,
   moveWagon,
@@ -23,12 +24,13 @@ import {
   placeBarn,
   placeFigure,
   placeTile,
+  PLAYER_PALETTE,
   ransomPrisoner,
   recallAbbot,
   resolveArrowBonus,
   serializeState,
   skipFigureAction,
-} from '../js/engine/rules.js';
+} from '../js/games/carcassonne/engine/rules.js';
 
 let passed = 0;
 let failed = 0;
@@ -443,6 +445,33 @@ test('Auto-End Turn when 0 legal actions exist in PLACE_FIGURE_OR_ACTION', () =>
   assert(autoAdvanceIfNoActions(s), 'autoAdvanceIfNoActions triggered');
   assertEqual(s.currentPlayerIndex, 1, 'Turn automatically advanced to Player 2');
   assertEqual(s.phase, PHASES.PLACE_TILE, 'Player 2 is in PLACE_TILE');
+});
+
+// 15. Expansion-aware player cap (5 without IC, 6 with IC) & free 8-color assignment
+test('Carcassonne Polish: 5-player cap without IC, 6 with IC, and non-default 8-color persistence', () => {
+  assertEqual(getMaxPlayersForCarcassonne({ innsCathedrals: false }), 5, 'Max 5 without IC');
+  assertEqual(getMaxPlayersForCarcassonne({ innsCathedrals: true }), 6, 'Max 6 with IC');
+
+  const sixPlayers = [
+    { name: 'TealP', isBot: false, colorIndex: 7 },
+    { name: 'OrangeP', isBot: false, colorIndex: 6 },
+    { name: 'PinkP', isBot: false, colorIndex: 4 },
+    { name: 'WhiteP', isBot: false, colorIndex: 5 },
+    { name: 'YellowP', isBot: false, colorIndex: 3 },
+    { name: 'ExtraP', isBot: false, colorIndex: 0 },
+  ];
+
+  const sNoIC = createGameState({ seed: 'cap5', expansions: { innsCathedrals: false }, players: sixPlayers });
+  assertEqual(sNoIC.players.length, 5, 'Capped to 5 players when IC is disabled');
+  assertEqual(sNoIC.players[0].color, PLAYER_PALETTE[7].color, 'Preserved Teal colorIndex=7');
+  assertEqual(sNoIC.players[1].color, PLAYER_PALETTE[6].color, 'Preserved Orange colorIndex=6');
+
+  const sWithIC = createGameState({ seed: 'cap6', expansions: { innsCathedrals: true, tower: true }, players: sixPlayers });
+  assertEqual(sWithIC.players.length, 6, 'Unlocked 6 players when IC is enabled');
+  assertEqual(sWithIC.players[5].towerFloors, 5, '6-player Tower supply = 5 floors');
+
+  const roundTrip = deserializeState(JSON.parse(JSON.stringify(serializeState(sNoIC))));
+  assertEqual(roundTrip.players[0].color, PLAYER_PALETTE[7].color, 'Custom color survived serialization');
 });
 
 log(`\nSUMMARY: ${passed} passed, ${failed} failed`);

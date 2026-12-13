@@ -1,57 +1,16 @@
-import { stepBot } from '../engine/bot.js';
-import {
-  autoAdvanceIfNoActions,
-  buildTowerFloor,
-  capTower,
-  captureTowerTarget,
-  evictWithPrincess,
-  moveDragonStep,
-  moveFairy,
-  moveWagon,
-  PHASES,
-  placeAbbey,
-  placeBarn,
-  placeFigure,
-  placeTile,
-  ransomPrisoner,
-  recallAbbot,
-  resolveArrowBonus,
-  sanitizeStateForNetwork,
-  skipFigureAction,
-} from '../engine/rules.js';
-
-const MP_SESSION_KEY = 'carcassonne_mp_session_v1';
-
 /**
- * Play a subtle Web Audio API chime when it becomes the local player's turn.
+ * Game-Agnostic Host-Authoritative Multiplayer Client (HTTP Short-Polling)
+ * Supports both legacy single-blob state (Carcassonne) and split { publicState, privateState } (Saboteur).
  */
-export function playTurnChime() {
-  try {
-    const AudioCtx = window.AudioContext || window.webkitAudioContext;
-    if (!AudioCtx) return;
-    const ctx = new AudioCtx();
-    const osc = ctx.createOscillator();
-    const gain = ctx.createGain();
-    osc.type = 'sine';
-    osc.frequency.setValueAtTime(523.25, ctx.currentTime); // C5
-    osc.frequency.setValueAtTime(659.25, ctx.currentTime + 0.09); // E5
-    gain.gain.setValueAtTime(0.08, ctx.currentTime);
-    gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.28);
-    osc.connect(gain);
-    gain.connect(ctx.destination);
-    osc.start();
-    osc.stop(ctx.currentTime + 0.29);
-    setTimeout(() => ctx.close().catch(() => {}), 400);
-  } catch {
-    // Audio blocked or unsupported
-  }
-}
+
+const MP_SESSION_KEY = 'ascii_gamebox_mp_session_v2';
 
 export class MultiplayerClient {
   constructor(callbacks = {}) {
     this.callbacks = callbacks;
     this.serverInfo = null;
     this.roomCode = null;
+    this.gameId = 'carcassonne';
     this.clientToken = null;
     this.role = null; // 'host' | 'guest' | 'spectator'
     this.seatIndex = -1;
@@ -86,6 +45,7 @@ export class MultiplayerClient {
         MP_SESSION_KEY,
         JSON.stringify({
           roomCode: this.roomCode,
+          gameId: this.gameId,
           clientToken: this.clientToken,
           role: this.role,
           seatIndex: this.seatIndex,
@@ -114,15 +74,16 @@ export class MultiplayerClient {
     }
   }
 
-  async createRoom(name) {
+  async createRoom(name, gameId = 'carcassonne') {
     const res = await fetch('/api/rooms', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ name }),
+      body: JSON.stringify({ name, gameId }),
     });
     const data = await res.json();
     if (!res.ok) throw new Error(data.error || 'Failed to create room');
     this.roomCode = data.roomCode;
+    this.gameId = data.gameId || gameId;
     this.clientToken = data.clientToken;
     this.role = 'host';
     this.seatIndex = 0;
@@ -145,6 +106,7 @@ export class MultiplayerClient {
     const data = await res.json();
     if (!res.ok) throw new Error(data.error || 'Failed to join room');
     this.roomCode = data.roomCode;
+    this.gameId = data.gameId || data.lobby?.gameId || 'carcassonne';
     this.clientToken = data.clientToken;
     this.role = data.role;
     this.seatIndex = data.seatIndex;
@@ -166,18 +128,21 @@ export class MultiplayerClient {
     const data = await res.json();
     if (res.ok && data.lobby) {
       this.lobby = data.lobby;
+      this.gameId = data.lobby.gameId || this.gameId;
       if (this.callbacks.onLobbyUpdate) this.callbacks.onLobbyUpdate(data.lobby);
     }
     return data;
   }
 
-  async startMatch(state) {
-    if (this.role !== 'host') return;
-    const sanitized = sanitizeStateForNetwork(state);
+  /**
+   * Host-only: start match with either `{ state }` or `{ publicState, privateBySeat }`.
+   */
+  async startMatch(statePayload) {
+    if (this.role !== 'host') return null;
     const res = await fetch(`/api/rooms/${this.roomCode}/start`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ clientToken: this.clientToken, state: sanitized }),
+      body: JSON.stringify({ clientToken: this.clientToken, ...statePayload }),
     });
     const data = await res.json();
     if (!res.ok) throw new Error(data.error || 'Failed to start match');
@@ -199,15 +164,17 @@ export class MultiplayerClient {
     return res.json();
   }
 
-  async pushState(state, lastProcessedSeq = 0) {
+  /**
+   * Host-only: publish updated state (`{ state }` or `{ publicState, privateBySeat }`).
+   */
+  async pushState(statePayload, lastProcessedSeq = 0) {
     if (this.role !== 'host' || !this.roomCode) return null;
-    const sanitized = sanitizeStateForNetwork(state);
     const res = await fetch(`/api/rooms/${this.roomCode}/state`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         clientToken: this.clientToken,
-        state: sanitized,
+        ...statePayload,
         lastProcessedSeq,
       }),
     });
@@ -252,6 +219,7 @@ export class MultiplayerClient {
           if (this.callbacks.onConnectionChange) this.callbacks.onConnectionChange(true);
         }
         this.lobby = data.lobby;
+        if (data.gameId) this.gameId = data.gameId;
         if (this.callbacks.onLobbyUpdate) this.callbacks.onLobbyUpdate(data.lobby);
 
         if (this.role === 'host' && Array.isArray(data.actions) && data.actions.length > 0) {
@@ -265,10 +233,10 @@ export class MultiplayerClient {
           }
         }
 
-        if (this.role !== 'host' && data.changed && data.state) {
+        if (this.role !== 'host' && data.changed) {
           this.version = data.version;
           if (this.callbacks.onRemoteState) {
-            this.callbacks.onRemoteState(data.state, data.status);
+            this.callbacks.onRemoteState(data, data.status);
           }
         }
       }
@@ -293,97 +261,4 @@ export class MultiplayerClient {
     }
     return `${base}/?room=${this.roomCode}`;
   }
-}
-
-/**
- * Determine which seatIndex is legally allowed to act right now (REQ-MP-002).
- */
-export function getActiveSeatIndex(state) {
-  if (!state || state.phase === PHASES.GAME_OVER) return -1;
-  if (state.phase === PHASES.DRAGON_MOVEMENT) return state.dragonMoverIndex;
-  if (state.phase === PHASES.WAGON_MOVE && state.pendingWagons.length > 0) {
-    return state.pendingWagons[0].ownerId;
-  }
-  return state.currentPlayerIndex;
-}
-
-/**
- * Host-authoritative action executor: validates seatIndex and dispatches through rules.js.
- * Also runs autoAdvanceIfNoActions and any subsequent AI Bot turns.
- */
-export function executeValidatedAction(state, seatIndex, action) {
-  if (!state || !action) return false;
-  const expectedSeat = getActiveSeatIndex(state);
-  if (seatIndex !== expectedSeat) {
-    return false;
-  }
-
-  const p = action.payload || {};
-  let ok = false;
-  switch (action.type) {
-    case 'PLACE_TILE':
-      ok = placeTile(state, p.x, p.y, p.rot);
-      break;
-    case 'PLACE_ABBEY':
-      ok = placeAbbey(state, p.x, p.y);
-      break;
-    case 'PLACE_FIGURE':
-      ok = placeFigure(state, p);
-      break;
-    case 'RECALL_ABBOT':
-      ok = recallAbbot(state);
-      break;
-    case 'PRINCESS_EVICT':
-      ok = evictWithPrincess(state, p.figureId);
-      break;
-    case 'PLACE_BARN':
-      ok = placeBarn(state, p.cx, p.cy);
-      break;
-    case 'TOWER_BUILD':
-      ok = buildTowerFloor(state, p.x, p.y);
-      break;
-    case 'TOWER_CAP':
-      ok = capTower(state, p.x, p.y);
-      break;
-    case 'TOWER_CAPTURE':
-      ok = captureTowerTarget(state, p.figureId);
-      break;
-    case 'FAIRY_MOVE':
-      ok = moveFairy(state, p.figureId);
-      break;
-    case 'SKIP_FIGURE':
-      ok = skipFigureAction(state);
-      break;
-    case 'RANSOM_PRISONER':
-      ok = ransomPrisoner(state, p.captorId);
-      break;
-    case 'MOVE_DRAGON':
-      ok = moveDragonStep(state, p.x, p.y);
-      break;
-    case 'ARROW_BONUS':
-      ok = resolveArrowBonus(state, p);
-      break;
-    case 'WAGON_MOVE':
-      ok = moveWagon(state, p);
-      break;
-    default:
-      ok = false;
-  }
-
-  if (!ok) return false;
-
-  // Auto-skip if 0 legal actions remain in current optional phase
-  autoAdvanceIfNoActions(state);
-
-  // Run any subsequent AI bot turns synchronously on the host
-  let guard = 0;
-  while (state.phase !== PHASES.GAME_OVER && guard < 120) {
-    const activeIdx = getActiveSeatIndex(state);
-    const activePlayer = state.players[activeIdx];
-    if (!activePlayer || !activePlayer.isBot) break;
-    if (!stepBot(state)) break;
-    guard++;
-  }
-
-  return true;
 }
