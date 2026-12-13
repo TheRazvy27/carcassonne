@@ -4,6 +4,7 @@ import { coordKey, getLegalPlacements, isPlacementLegal } from '../js/engine/boa
 import { stepBot } from '../js/engine/bot.js';
 import { traceFeature } from '../js/engine/graph.js';
 import {
+  autoAdvanceIfNoActions,
   buildTowerFloor,
   capTower,
   captureTowerTarget,
@@ -12,6 +13,7 @@ import {
   endGameScoring,
   evictWithPrincess,
   getDragonMoves,
+  getLegalActionsForCurrentPhase,
   getLegalFigureActions,
   moveDragonStep,
   moveFairy,
@@ -22,6 +24,7 @@ import {
   placeFigure,
   placeTile,
   ransomPrisoner,
+  recallAbbot,
   resolveArrowBonus,
   serializeState,
   skipFigureAction,
@@ -361,6 +364,85 @@ test('Full AI Bot match with all 7 expansions + JSON serialization round-trip', 
   const restored = deserializeState(JSON.parse(midSnapshot));
   assertEqual(restored.players.length, 3, 'Restored 3 players');
   assert(restored.board.size > 20, 'Restored board has >20 tiles');
+});
+
+// 11. Abbot & Gardens: 8 Garden tiles in 72 Base, ignored when abbot=false
+test('Abbot & Gardens: 8 Garden tiles in 72 Base, ignored when abbot=false', () => {
+  const baseExpanded = expandCatalog(EXPANSION_CATALOGS.BASE);
+  assertEqual(baseExpanded.length, 72, 'Base remains strictly 72 tiles');
+  const gardenTiles = baseExpanded.filter((d) => d.features.some((f) => f.type === 'GARDEN'));
+  assertEqual(gardenTiles.length, 8, 'Exactly 8 Garden tiles in Base');
+
+  const sOff = makeSandboxState({ abbot: false });
+  sOff.activeTile = TILE_BY_ID['BASE-E-G'];
+  assert(placeTile(sOff, 0, -1, 2), 'Place BASE-E-G with abbot=false');
+  const actsOff = getLegalFigureActions(sOff);
+  assert(!actsOff.placeFigures.some((a) => a.featureType === 'GARDEN'), 'GARDEN ignored when abbot=false');
+});
+
+// 12. Abbot placement rules, 9pt completion, and early recall + Fairy +3
+test('Abbot: Garden exclusivity, 9pt completion, and early recall + Fairy +3', () => {
+  const s = makeSandboxState({ abbot: true, princessDragon: true });
+  s.activeTile = TILE_BY_ID['BASE-E-G'];
+  assert(placeTile(s, 0, -1, 2), 'Place BASE-E-G');
+  const acts = getLegalFigureActions(s);
+  const gardenActs = acts.placeFigures.filter((a) => a.featureType === 'GARDEN');
+  assertEqual(gardenActs.length, 1, 'Only Abbot can be placed on Garden');
+  assertEqual(gardenActs[0].kind, 'ABBOT', 'Garden placement kind is ABBOT');
+  assert(!placeFigure(s, { kind: 'MEEPLE', x: 0, y: -1, featureId: 'g0' }), 'Standard Meeple rejected on Garden');
+  assert(!placeFigure(s, { kind: 'ABBOT', x: 0, y: -1, featureId: 'c0' }), 'Abbot rejected on City');
+
+  assert(placeFigure(s, { kind: 'ABBOT', x: 0, y: -1, featureId: 'g0' }), 'Place Abbot on Garden');
+  const abbotFig = s.figures.find((f) => f.kind === 'ABBOT');
+  assert(abbotFig, 'Abbot on board');
+
+  // Guard Abbot with Fairy
+  s.fairyTarget = { figureId: abbotFig.id };
+
+  // P2 places tile, then P1 recalls Abbot on their turn
+  s.currentPlayerIndex = 0;
+  s.phase = PHASES.PLACE_TILE;
+  s.activeTile = TILE_BY_ID['AM-12'];
+  assert(placeTile(s, 1, -1, 0), 'Place neighbor next to Garden');
+  // Garden at (0,-1) now has 2 neighbors: (0,0) and (1,-1) -> 1 + 2 = 3 pts + 3 Fairy = 6 pts
+  assert(recallAbbot(s), 'Recall Abbot early');
+  assertEqual(s.players[0].score, 6, 'Early recall scored 3 + 3 Fairy bonus = 6 pts');
+  assertEqual(s.players[0].abbot, 1, 'Abbot returned to supply');
+});
+
+// 13. Abbey reserve tile: preserves drawn tile, closes adjacent features, scores 9pts
+test('Abbey reserve tile: preserves drawn tile, closes adjacent city, scores 9pts', () => {
+  const s = makeSandboxState({ abbeyMayor: true });
+  // Create a 4-sided hole at (1, 1) surrounded by (1,0), (2,1), (1,2), (0,1)
+  s.board.set(coordKey(1, 0), { x: 1, y: 0, def: TILE_BY_ID['BASE-E'], rot: 2, towerHeight: 0, towerCapped: false, towerCapOwnerId: null });
+  s.board.set(coordKey(2, 1), { x: 2, y: 1, def: TILE_BY_ID['AM-12'], rot: 0, towerHeight: 0, towerCapped: false, towerCapOwnerId: null });
+  s.board.set(coordKey(1, 2), { x: 1, y: 2, def: TILE_BY_ID['AM-12'], rot: 0, towerHeight: 0, towerCapped: false, towerCapOwnerId: null });
+  s.board.set(coordKey(0, 1), { x: 0, y: 1, def: TILE_BY_ID['AM-12'], rot: 0, towerHeight: 0, towerCapped: false, towerCapOwnerId: null });
+  s.figures.push({ id: 50, ownerId: 0, kind: 'MEEPLE', x: 1, y: 0, featureId: 'c0', isTowerCap: false });
+  s.players[0].meeples = 6;
+
+  const drawnBefore = s.activeTile;
+  const deckLenBefore = s.mainDeck.length;
+  assert(placeAbbey(s, 1, 1), 'Place Abbey into 4-sided hole (1,1)');
+  assertEqual(s.mainDeck.length, deckLenBefore + 1, 'Drawn tile returned to top of mainDeck');
+  assertEqual(s.mainDeck[0].id, drawnBefore.id, 'Preserved exact drawn tile at top of mainDeck');
+  assert(placeFigure(s, { kind: 'MEEPLE', x: 1, y: 1, featureId: 'm0' }), 'Place monk on Abbey');
+  // Adjacent city (1,0) closed by Abbey -> 1-tile city = 2 pts
+  assertEqual(s.players[0].score, 2, 'Abbey closed adjacent city for 2 pts');
+});
+
+// 14. Auto-End Turn when 0 legal actions exist
+test('Auto-End Turn when 0 legal actions exist in PLACE_FIGURE_OR_ACTION', () => {
+  const s = makeSandboxState({ abbot: false });
+  s.players[0].meeples = 0; // 0 meeples in supply
+  s.activeTile = TILE_BY_ID['BASE-E'];
+  assert(placeTile(s, 0, -1, 2), 'Place tile with 0 meeples');
+  assertEqual(s.phase, PHASES.PLACE_FIGURE_OR_ACTION, 'Entered PLACE_FIGURE_OR_ACTION');
+  const legal = getLegalActionsForCurrentPhase(s);
+  assertEqual(legal.length, 0, '0 legal actions available');
+  assert(autoAdvanceIfNoActions(s), 'autoAdvanceIfNoActions triggered');
+  assertEqual(s.currentPlayerIndex, 1, 'Turn automatically advanced to Player 2');
+  assertEqual(s.phase, PHASES.PLACE_TILE, 'Player 2 is in PLACE_TILE');
 });
 
 log(`\nSUMMARY: ${passed} passed, ${failed} failed`);

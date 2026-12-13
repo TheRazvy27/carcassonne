@@ -1,11 +1,13 @@
 import { getLegalPlacements, getTile } from './board.js';
 import { traceFeature } from './graph.js';
 import {
+  autoAdvanceIfNoActions,
   buildTowerFloor,
   captureTowerTarget,
   evictWithPrincess,
   getArrowBonusTargets,
   getDragonMoves,
+  getLegalActionsForCurrentPhase,
   getLegalFigureActions,
   getTowerCaptureTargets,
   getWagonMoveTargets,
@@ -16,6 +18,7 @@ import {
   placeBarn,
   placeFigure,
   placeTile,
+  recallAbbot,
   resolveArrowBonus,
   skipFigureAction,
 } from './rules.js';
@@ -90,6 +93,9 @@ export function stepBot(state) {
   }
 
   if (state.phase === PHASES.PLACE_FIGURE_OR_ACTION) {
+    if (getLegalActionsForCurrentPhase(state).length === 0) {
+      return autoAdvanceIfNoActions(state);
+    }
     const actions = getLegalFigureActions(state);
 
     // 1. Princess eviction of an opponent knight
@@ -104,14 +110,14 @@ export function stepBot(state) {
       return placeBarn(state, c.cx, c.cy);
     }
 
-    // 3. Place figure on best available feature (keep at least 1 meeple reserve late? No, place freely)
+    // 3. Place figure on best available feature
     if (actions.placeFigures.length > 0) {
-      // Score each placement
       let best = null;
       let bestVal = -1;
       for (const act of actions.placeFigures) {
         let val = 0;
-        if (act.featureType === 'MONASTERY') val = 9;
+        if (act.featureType === 'GARDEN') val = 9.5;
+        else if (act.featureType === 'MONASTERY') val = act.kind === 'ABBOT' ? 9 : 8.5;
         else if (act.featureType === 'CITY') val = 8;
         else if (act.featureType === 'ROAD') val = 5;
         else if (act.featureType === 'FIELD') val = activePlayer.meeples >= 3 ? 4 : 1;
@@ -121,7 +127,7 @@ export function stepBot(state) {
           const comp = traceFeature(state, act.x, act.y, act.featureId);
           val = comp && comp.hasShieldCount > 0 ? 10 : 1;
         }
-        if (act.kind === 'BIG_MEEPLE') val -= 1; // save big meeple slightly unless needed
+        if (act.kind === 'BIG_MEEPLE') val -= 1;
         if (act.triggersArrow) val += 4;
         if (act.isPortal) val -= 2;
 
@@ -132,6 +138,14 @@ export function stepBot(state) {
       }
       if (best && bestVal >= 3) {
         return placeFigure(state, best);
+      }
+    }
+
+    // 4. Recall Abbot if surrounded by >= 6 tiles (score >= 7) or late game
+    if (actions.abbotRecalls.length > 0) {
+      const rec = actions.abbotRecalls[0];
+      if (rec.score >= 7 || state.mainDeck.length <= 12) {
+        return recallAbbot(state);
       }
     }
 
@@ -163,7 +177,7 @@ export function stepBot(state) {
 
   if (state.phase === PHASES.ARROW_BONUS) {
     const targets = getArrowBonusTargets(state);
-    if (targets.length > 0 && activePlayer.meeples > 0) {
+    if (targets.length > 0) {
       targets.sort((a, b) => rankType(b.type) - rankType(a.type));
       return resolveArrowBonus(state, targets[0]);
     }

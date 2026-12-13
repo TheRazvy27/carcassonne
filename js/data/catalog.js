@@ -20,6 +20,7 @@ export const EXPANSION_CATALOGS = {
 };
 
 export const EXPANSION_META = [
+  { key: 'abbot', code: 'ABB', name: 'The Abbot', count: 0, defaultOn: true, desc: 'Gardens on 8 Base tiles + 1 Abbot / player (early recall)' },
   { key: 'river', code: 'RIV', name: 'The River', count: 12, desc: '12 river tiles replace the starting tile' },
   { key: 'innsCathedrals', code: 'IC', name: 'Inns & Cathedrals', count: 18, desc: 'Big Meeple (2x), Inns (2pt/tile), Cathedrals (3pt/tile)' },
   { key: 'tradersBuilders', code: 'TB', name: 'Traders & Builders', count: 24, desc: 'Wine/Grain/Cloth tokens, Builder extra turns, Pig (+1/city)' },
@@ -81,7 +82,7 @@ export function buildDecks(expansions) {
   }
 
   for (const meta of EXPANSION_META) {
-    if (meta.key === 'river') continue;
+    if (meta.key === 'river' || meta.key === 'abbot') continue;
     if (expansions?.[meta.key]) {
       mainPool.push(...expandCatalog(EXPANSION_CATALOGS[meta.key]));
     }

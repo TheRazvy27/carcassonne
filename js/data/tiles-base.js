@@ -36,7 +36,7 @@ export const TILES_BASE = [
     ],
   }),
 
-  // BASE-D (4, 1 is Start): City (N) + straight road R(E-W)
+  // BASE-D (4: 1 Start + 2 Plain + 1 Garden): City (N) + straight road R(E-W)
   makeTile({
     id: 'BASE-D', set: 'BASE', qty: 1, isStart: true, edges: [C, R, F, R],
     description: 'Starting Tile: City (N) + Road (E-W)',
@@ -48,7 +48,7 @@ export const TILES_BASE = [
     ],
   }),
   makeTile({
-    id: 'BASE-D2', set: 'BASE', qty: 3, edges: [C, R, F, R],
+    id: 'BASE-D2', set: 'BASE', qty: 2, edges: [C, R, F, R],
     description: 'City (N) + Road (E-W)',
     features: [
       { id: 'c0', type: 'CITY', ports: ['N0', 'N1', 'N2'], anchor: [0.5, 0.16] },
@@ -57,14 +57,34 @@ export const TILES_BASE = [
       { id: 'f1', type: 'FIELD', ports: ['E2', 'S0', 'S1', 'S2', 'W0'], adjacentCities: [], anchor: [0.5, 0.78] },
     ],
   }),
-
-  // BASE-E (5): 1-edge city C(N); 1 field
   makeTile({
-    id: 'BASE-E', set: 'BASE', qty: 5, edges: [C, F, F, F],
+    id: 'BASE-D-G', set: 'BASE', qty: 1, edges: [C, R, F, R],
+    description: 'City (N) + Road (E-W) + Garden',
+    features: [
+      { id: 'c0', type: 'CITY', ports: ['N0', 'N1', 'N2'], anchor: [0.5, 0.16] },
+      { id: 'r0', type: 'ROAD', ports: ['E1', 'W1'], anchor: [0.5, 0.5] },
+      { id: 'f0', type: 'FIELD', ports: ['E0', 'W2'], adjacentCities: ['c0'], anchor: [0.2, 0.35] },
+      { id: 'f1', type: 'FIELD', ports: ['E2', 'S0', 'S1', 'S2', 'W0'], adjacentCities: [], anchor: [0.22, 0.8] },
+      { id: 'g0', type: 'GARDEN', ports: [], anchor: [0.68, 0.76] },
+    ],
+  }),
+
+  // BASE-E (5: 4 Plain + 1 Garden): 1-edge city C(N); 1 field
+  makeTile({
+    id: 'BASE-E', set: 'BASE', qty: 4, edges: [C, F, F, F],
     description: 'City (N)',
     features: [
       { id: 'c0', type: 'CITY', ports: ['N0', 'N1', 'N2'], anchor: [0.5, 0.18] },
       { id: 'f0', type: 'FIELD', ports: ['E0', 'E1', 'E2', 'S0', 'S1', 'S2', 'W0', 'W1', 'W2'], adjacentCities: ['c0'], anchor: [0.5, 0.65] },
+    ],
+  }),
+  makeTile({
+    id: 'BASE-E-G', set: 'BASE', qty: 1, edges: [C, F, F, F],
+    description: 'City (N) + Garden',
+    features: [
+      { id: 'c0', type: 'CITY', ports: ['N0', 'N1', 'N2'], anchor: [0.5, 0.18] },
+      { id: 'f0', type: 'FIELD', ports: ['E0', 'E1', 'E2', 'S0', 'S1', 'S2', 'W0', 'W1', 'W2'], adjacentCities: ['c0'], anchor: [0.24, 0.68] },
+      { id: 'g0', type: 'GARDEN', ports: [], anchor: [0.68, 0.68] },
     ],
   }),
 
@@ -90,9 +110,9 @@ export const TILES_BASE = [
     ],
   }),
 
-  // BASE-H (3): 2 separate opposite cities C(N), C(S); 1 connecting field
+  // BASE-H (3: 2 Plain + 1 Garden): 2 separate opposite cities C(N), C(S); 1 connecting field
   makeTile({
-    id: 'BASE-H', set: 'BASE', qty: 3, edges: [C, F, C, F],
+    id: 'BASE-H', set: 'BASE', qty: 2, edges: [C, F, C, F],
     description: 'Separate Cities (N, S)',
     features: [
       { id: 'c0', type: 'CITY', ports: ['N0', 'N1', 'N2'], anchor: [0.5, 0.16] },
@@ -100,10 +120,20 @@ export const TILES_BASE = [
       { id: 'f0', type: 'FIELD', ports: ['E0', 'E1', 'E2', 'W0', 'W1', 'W2'], adjacentCities: ['c0', 'c1'], anchor: [0.5, 0.5] },
     ],
   }),
-
-  // BASE-I (2): 2 separate adjacent cities C(N), C(E); 1 field
   makeTile({
-    id: 'BASE-I', set: 'BASE', qty: 2, edges: [C, C, F, F],
+    id: 'BASE-H-G', set: 'BASE', qty: 1, edges: [C, F, C, F],
+    description: 'Separate Cities (N, S) + Garden',
+    features: [
+      { id: 'c0', type: 'CITY', ports: ['N0', 'N1', 'N2'], anchor: [0.5, 0.16] },
+      { id: 'c1', type: 'CITY', ports: ['S0', 'S1', 'S2'], anchor: [0.5, 0.84] },
+      { id: 'f0', type: 'FIELD', ports: ['E0', 'E1', 'E2', 'W0', 'W1', 'W2'], adjacentCities: ['c0', 'c1'], anchor: [0.22, 0.5] },
+      { id: 'g0', type: 'GARDEN', ports: [], anchor: [0.68, 0.5] },
+    ],
+  }),
+
+  // BASE-I (2: 1 Plain + 1 Garden): 2 separate adjacent cities C(N), C(E); 1 field
+  makeTile({
+    id: 'BASE-I', set: 'BASE', qty: 1, edges: [C, C, F, F],
     description: 'Separate Cities (N, E)',
     features: [
       { id: 'c0', type: 'CITY', ports: ['N0', 'N1', 'N2'], anchor: [0.5, 0.16] },
@@ -111,16 +141,37 @@ export const TILES_BASE = [
       { id: 'f0', type: 'FIELD', ports: ['S0', 'S1', 'S2', 'W0', 'W1', 'W2'], adjacentCities: ['c0', 'c1'], anchor: [0.35, 0.65] },
     ],
   }),
-
-  // BASE-J (3): City (N) + curved road R(E-S)
   makeTile({
-    id: 'BASE-J', set: 'BASE', qty: 3, edges: [C, R, R, F],
+    id: 'BASE-I-G', set: 'BASE', qty: 1, edges: [C, C, F, F],
+    description: 'Separate Cities (N, E) + Garden',
+    features: [
+      { id: 'c0', type: 'CITY', ports: ['N0', 'N1', 'N2'], anchor: [0.5, 0.16] },
+      { id: 'c1', type: 'CITY', ports: ['E0', 'E1', 'E2'], anchor: [0.84, 0.5] },
+      { id: 'f0', type: 'FIELD', ports: ['S0', 'S1', 'S2', 'W0', 'W1', 'W2'], adjacentCities: ['c0', 'c1'], anchor: [0.22, 0.72] },
+      { id: 'g0', type: 'GARDEN', ports: [], anchor: [0.46, 0.56] },
+    ],
+  }),
+
+  // BASE-J (3: 2 Plain + 1 Garden): City (N) + curved road R(E-S)
+  makeTile({
+    id: 'BASE-J', set: 'BASE', qty: 2, edges: [C, R, R, F],
     description: 'City (N) + Curved Road (E-S)',
     features: [
       { id: 'c0', type: 'CITY', ports: ['N0', 'N1', 'N2'], anchor: [0.5, 0.16] },
       { id: 'r0', type: 'ROAD', ports: ['E1', 'S1'], anchor: [0.65, 0.65] },
       { id: 'f0', type: 'FIELD', ports: ['E0', 'S2', 'W0', 'W1', 'W2'], adjacentCities: ['c0'], anchor: [0.25, 0.6] },
       { id: 'f1', type: 'FIELD', ports: ['E2', 'S0'], adjacentCities: [], anchor: [0.82, 0.82] },
+    ],
+  }),
+  makeTile({
+    id: 'BASE-J-G', set: 'BASE', qty: 1, edges: [C, R, R, F],
+    description: 'City (N) + Curved Road (E-S) + Garden',
+    features: [
+      { id: 'c0', type: 'CITY', ports: ['N0', 'N1', 'N2'], anchor: [0.5, 0.16] },
+      { id: 'r0', type: 'ROAD', ports: ['E1', 'S1'], anchor: [0.65, 0.65] },
+      { id: 'f0', type: 'FIELD', ports: ['E0', 'S2', 'W0', 'W1', 'W2'], adjacentCities: ['c0'], anchor: [0.18, 0.78] },
+      { id: 'f1', type: 'FIELD', ports: ['E2', 'S0'], adjacentCities: [], anchor: [0.82, 0.82] },
+      { id: 'g0', type: 'GARDEN', ports: [], anchor: [0.28, 0.56] },
     ],
   }),
 
@@ -162,13 +213,22 @@ export const TILES_BASE = [
     ],
   }),
 
-  // BASE-N (3): Connected City (N-W)
+  // BASE-N (3: 2 Plain + 1 Garden): Connected City (N-W)
   makeTile({
-    id: 'BASE-N', set: 'BASE', qty: 3, edges: [C, F, F, C],
+    id: 'BASE-N', set: 'BASE', qty: 2, edges: [C, F, F, C],
     description: 'Corner City (N-W)',
     features: [
       { id: 'c0', type: 'CITY', ports: ['N0', 'N1', 'N2', 'W0', 'W1', 'W2'], anchor: [0.28, 0.28] },
       { id: 'f0', type: 'FIELD', ports: ['E0', 'E1', 'E2', 'S0', 'S1', 'S2'], adjacentCities: ['c0'], anchor: [0.72, 0.72] },
+    ],
+  }),
+  makeTile({
+    id: 'BASE-N-G', set: 'BASE', qty: 1, edges: [C, F, F, C],
+    description: 'Corner City (N-W) + Garden',
+    features: [
+      { id: 'c0', type: 'CITY', ports: ['N0', 'N1', 'N2', 'W0', 'W1', 'W2'], anchor: [0.28, 0.28] },
+      { id: 'f0', type: 'FIELD', ports: ['E0', 'E1', 'E2', 'S0', 'S1', 'S2'], adjacentCities: ['c0'], anchor: [0.8, 0.35] },
+      { id: 'g0', type: 'GARDEN', ports: [], anchor: [0.68, 0.72] },
     ],
   }),
 
@@ -240,9 +300,9 @@ export const TILES_BASE = [
     ],
   }),
 
-  // BASE-U (8): Straight road R(N-S); 2 fields (E, W)
+  // BASE-U (8: 7 Plain + 1 Garden): Straight road R(N-S); 2 fields (E, W)
   makeTile({
-    id: 'BASE-U', set: 'BASE', qty: 8, edges: [R, F, R, F],
+    id: 'BASE-U', set: 'BASE', qty: 7, edges: [R, F, R, F],
     description: 'Straight Road (N-S)',
     features: [
       { id: 'r0', type: 'ROAD', ports: ['N1', 'S1'], anchor: [0.5, 0.5] },
@@ -250,15 +310,35 @@ export const TILES_BASE = [
       { id: 'f1', type: 'FIELD', ports: ['N0', 'S2', 'W0', 'W1', 'W2'], adjacentCities: [], anchor: [0.2, 0.5] },
     ],
   }),
-
-  // BASE-V (9): Curved road R(S-W); 2 fields (inner SW, outer NE)
   makeTile({
-    id: 'BASE-V', set: 'BASE', qty: 9, edges: [F, F, R, R],
+    id: 'BASE-U-G', set: 'BASE', qty: 1, edges: [R, F, R, F],
+    description: 'Straight Road (N-S) + Garden',
+    features: [
+      { id: 'r0', type: 'ROAD', ports: ['N1', 'S1'], anchor: [0.5, 0.5] },
+      { id: 'f0', type: 'FIELD', ports: ['N2', 'E0', 'E1', 'E2', 'S0'], adjacentCities: [], anchor: [0.8, 0.24] },
+      { id: 'f1', type: 'FIELD', ports: ['N0', 'S2', 'W0', 'W1', 'W2'], adjacentCities: [], anchor: [0.2, 0.5] },
+      { id: 'g0', type: 'GARDEN', ports: [], anchor: [0.76, 0.62] },
+    ],
+  }),
+
+  // BASE-V (9: 8 Plain + 1 Garden): Curved road R(S-W); 2 fields (inner SW, outer NE)
+  makeTile({
+    id: 'BASE-V', set: 'BASE', qty: 8, edges: [F, F, R, R],
     description: 'Curved Road (S-W)',
     features: [
       { id: 'r0', type: 'ROAD', ports: ['S1', 'W1'], anchor: [0.38, 0.62] },
       { id: 'f0', type: 'FIELD', ports: ['N0', 'N1', 'N2', 'E0', 'E1', 'E2', 'S0', 'W2'], adjacentCities: [], anchor: [0.72, 0.28] },
       { id: 'f1', type: 'FIELD', ports: ['S2', 'W0'], adjacentCities: [], anchor: [0.18, 0.82] },
+    ],
+  }),
+  makeTile({
+    id: 'BASE-V-G', set: 'BASE', qty: 1, edges: [F, F, R, R],
+    description: 'Curved Road (S-W) + Garden',
+    features: [
+      { id: 'r0', type: 'ROAD', ports: ['S1', 'W1'], anchor: [0.38, 0.62] },
+      { id: 'f0', type: 'FIELD', ports: ['N0', 'N1', 'N2', 'E0', 'E1', 'E2', 'S0', 'W2'], adjacentCities: [], anchor: [0.24, 0.24] },
+      { id: 'f1', type: 'FIELD', ports: ['S2', 'W0'], adjacentCities: [], anchor: [0.18, 0.82] },
+      { id: 'g0', type: 'GARDEN', ports: [], anchor: [0.7, 0.34] },
     ],
   }),
 

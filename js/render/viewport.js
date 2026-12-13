@@ -1,3 +1,4 @@
+import { TILE_ABBEY } from '../data/catalog.js';
 import { rotateAnchor } from '../data/tile-helpers.js';
 import { coordKey, getLegalPlacements, getTile } from '../engine/board.js';
 import { getFairyTileCoord, PHASES } from '../engine/rules.js';
@@ -17,9 +18,9 @@ export class BoardViewport {
 
     this.panX = 0; // world center offset in px
     this.panY = 0;
-    this.zoom = 0.85;
-    this.minZoom = 0.35;
-    this.maxZoom = 2.2;
+    this.zoom = 0.7;
+    this.minZoom = 0.25;
+    this.maxZoom = 2.6;
 
     this.glowMode = true;
     this.animateAmbient = true;
@@ -27,6 +28,8 @@ export class BoardViewport {
 
     this.state = null;
     this.activeRot = 0;
+    this.abbeyMode = false;
+    this.abbeyPlacements = [];
     this.legalPlacements = [];
     this.selectionBadges = []; // { id, label, wx, wy, action }
     this.hoveredTile = null;
@@ -68,14 +71,17 @@ export class BoardViewport {
     this.panY = worldBeforeY - (pivotScreenY - this.height / 2) / this.zoom;
   }
 
-  setState(state, activeRot, selectionBadges = []) {
+  setState(state, activeRot, selectionBadges = [], abbeyMode = false) {
     this.state = state;
     this.activeRot = activeRot;
+    this.abbeyMode = abbeyMode;
     this.selectionBadges = selectionBadges;
     if (state && state.phase === PHASES.PLACE_TILE && state.activeTile) {
       this.legalPlacements = getLegalPlacements(state, state.activeTile);
+      this.abbeyPlacements = abbeyMode ? getLegalPlacements(state, TILE_ABBEY) : [];
     } else {
       this.legalPlacements = [];
+      this.abbeyPlacements = [];
     }
   }
 
@@ -135,10 +141,15 @@ export class BoardViewport {
         }
 
         if (this.state.phase === PHASES.PLACE_TILE) {
-          const match = this.legalPlacements.find(
-            (p) => p.x === tx && p.y === ty && p.rot === this.activeRot
-          );
-          this.hoveredGhost = match || null;
+          if (this.abbeyMode) {
+            const match = this.abbeyPlacements.find((p) => p.x === tx && p.y === ty);
+            this.hoveredGhost = match || null;
+          } else {
+            const match = this.legalPlacements.find(
+              (p) => p.x === tx && p.y === ty && p.rot === this.activeRot
+            );
+            this.hoveredGhost = match || null;
+          }
         } else {
           this.hoveredGhost = null;
         }
@@ -193,8 +204,15 @@ export class BoardViewport {
       }
     }
 
-    // 2. Place tile on legal ghost
+    // 2. Place tile (or Abbey) on legal ghost
     if (this.state.phase === PHASES.PLACE_TILE) {
+      if (this.abbeyMode) {
+        const match = this.abbeyPlacements.find((p) => p.x === tx && p.y === ty);
+        if (match && this.callbacks.onPlaceAbbey) {
+          this.callbacks.onPlaceAbbey(tx, ty);
+        }
+        return;
+      }
       const match = this.legalPlacements.find(
         (p) => p.x === tx && p.y === ty && p.rot === this.activeRot
       );
@@ -232,10 +250,12 @@ export class BoardViewport {
     const minTy = Math.floor((this.panY - halfH) / TILE_PX_SIZE - 1);
     const maxTy = Math.ceil((this.panY + halfH) / TILE_PX_SIZE + 1);
 
-    // 1. Blit cached 36x18 ASCII tiles with frustum culling
+    const abbotEnabled = Boolean(this.state.expansions?.abbot);
+
+    // 1. Blit cached 48x24 ASCII tiles with frustum culling
     for (const tile of this.state.board.values()) {
       if (tile.x < minTx || tile.x > maxTx || tile.y < minTy || tile.y > maxTy) continue;
-      const bmp = getCachedTileCanvas(tile.def, tile.rot, this.glowMode, dpr);
+      const bmp = getCachedTileCanvas(tile.def, tile.rot, this.glowMode, dpr, abbotEnabled);
       const px = tile.x * TILE_PX_SIZE - TILE_PX_SIZE / 2;
       const py = tile.y * TILE_PX_SIZE - TILE_PX_SIZE / 2;
       ctx.drawImage(bmp, px, py, TILE_PX_SIZE, TILE_PX_SIZE);
@@ -253,8 +273,36 @@ export class BoardViewport {
       this._renderAmbientAnimations(ctx, now, minTx, maxTx, minTy, maxTy);
     }
 
-    // 3. Legal placement ghost boxes (REQ-UI-004)
-    if (this.state.phase === PHASES.PLACE_TILE && this.state.activeTile && this.showLegalHints) {
+    // 3. Legal placement ghost boxes (cyan for regular, gold for Abbey mode)
+    if (this.state.phase === PHASES.PLACE_TILE && this.abbeyMode) {
+      for (const p of this.abbeyPlacements) {
+        if (p.x < minTx || p.x > maxTx || p.y < minTy || p.y > maxTy) continue;
+        const px = p.x * TILE_PX_SIZE - TILE_PX_SIZE / 2;
+        const py = p.y * TILE_PX_SIZE - TILE_PX_SIZE / 2;
+        if (this.hoveredGhost && this.hoveredGhost.x === p.x && this.hoveredGhost.y === p.y) {
+          const previewBmp = getCachedTileCanvas(TILE_ABBEY, 0, this.glowMode, dpr, abbotEnabled);
+          ctx.save();
+          ctx.globalAlpha = 0.78;
+          ctx.drawImage(previewBmp, px, py, TILE_PX_SIZE, TILE_PX_SIZE);
+          ctx.restore();
+          ctx.strokeStyle = '#facc15';
+          ctx.lineWidth = 3;
+          ctx.strokeRect(px + 2, py + 2, TILE_PX_SIZE - 4, TILE_PX_SIZE - 4);
+        } else {
+          ctx.save();
+          ctx.setLineDash([10, 6]);
+          ctx.strokeStyle = 'rgba(250, 204, 21, 0.9)';
+          ctx.lineWidth = 3;
+          ctx.strokeRect(px + 4, py + 4, TILE_PX_SIZE - 8, TILE_PX_SIZE - 8);
+          ctx.restore();
+          ctx.fillStyle = '#facc15';
+          ctx.font = 'bold 16px "SF Mono", Menlo, monospace';
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'middle';
+          ctx.fillText('[ABBEY]', p.x * TILE_PX_SIZE, p.y * TILE_PX_SIZE);
+        }
+      }
+    } else if (this.state.phase === PHASES.PLACE_TILE && this.state.activeTile && this.showLegalHints) {
       const seenCoords = new Set();
       for (const p of this.legalPlacements) {
         if (p.x < minTx || p.x > maxTx || p.y < minTy || p.y > maxTy) continue;
@@ -267,7 +315,7 @@ export class BoardViewport {
         const py = p.y * TILE_PX_SIZE - TILE_PX_SIZE / 2;
 
         if (this.hoveredGhost && this.hoveredGhost.x === p.x && this.hoveredGhost.y === p.y && matchesCurrentRot) {
-          const previewBmp = getCachedTileCanvas(this.state.activeTile, this.activeRot, this.glowMode, dpr);
+          const previewBmp = getCachedTileCanvas(this.state.activeTile, this.activeRot, this.glowMode, dpr, abbotEnabled);
           ctx.save();
           ctx.globalAlpha = 0.72;
           ctx.drawImage(previewBmp, px, py, TILE_PX_SIZE, TILE_PX_SIZE);

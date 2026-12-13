@@ -3,6 +3,7 @@ import { EXPANSION_META, getTotalTileCount, TILE_ABBEY } from '../data/catalog.j
 import { getLegalPlacements, getTile } from '../engine/board.js';
 import { stepBot } from '../engine/bot.js';
 import {
+  autoAdvanceIfNoActions,
   buildTowerFloor,
   captureTowerTarget,
   createGameState,
@@ -10,6 +11,7 @@ import {
   evictWithPrincess,
   getArrowBonusTargets,
   getDragonMoves,
+  getLegalActionsForCurrentPhase,
   getLegalFigureActions,
   getTowerCaptureTargets,
   getWagonMoveTargets,
@@ -23,6 +25,7 @@ import {
   placeTile,
   PLAYER_PALETTE,
   ransomPrisoner,
+  recallAbbot,
   resolveArrowBonus,
   serializeState,
   skipFigureAction,
@@ -38,6 +41,7 @@ export class GameUI {
       { name: 'Bot 2', isBot: true, colorIndex: 1 },
     ];
     this.setupExpansions = {
+      abbot: true,
       river: false,
       innsCathedrals: false,
       tradersBuilders: false,
@@ -49,13 +53,16 @@ export class GameUI {
 
     this.state = null;
     this.activeRot = 0;
+    this.abbeyMode = false;
     this.turnSnapshot = null;
     this.selectionBadges = [];
     this.slotActions = [];
     this.botTimer = null;
+    this.autoSkipTimer = null;
 
     this.viewport = new BoardViewport(document.getElementById('board-canvas'), {
       onPlaceTile: (x, y, rot) => this.handlePlaceTile(x, y, rot),
+      onPlaceAbbey: (x, y) => this.handlePlaceAbbey(x, y),
       onSelectBadge: (badge) => this.handleSelectBadge(badge),
       onHoverTile: (tile, tx, ty) => this.updateHoverBar(tile, tx, ty),
     });
@@ -165,7 +172,9 @@ export class GameUI {
         this._updateTileCounter();
       });
       const title = document.createElement('span');
-      title.textContent = `${meta.name} (${meta.count} tiles)`;
+      title.textContent = meta.key === 'abbot'
+        ? `${meta.name} (Gardens on 8 Base tiles + 1 Abbot / player)`
+        : `${meta.name} (${meta.count} tiles)`;
       top.append(cb, title);
 
       const desc = document.createElement('div');
@@ -290,8 +299,17 @@ export class GameUI {
     if (!this.state || this.state.players[this.state.currentPlayerIndex].isBot) return;
     if (placeTile(this.state, x, y, rot)) {
       this.activeRot = 0;
-      this.refreshUI();
-      this._scheduleBotIfNeeded();
+      this.abbeyMode = false;
+      this.afterHumanAction();
+    }
+  }
+
+  handlePlaceAbbey(x, y) {
+    if (!this.state || this.state.players[this.state.currentPlayerIndex].isBot) return;
+    if (placeAbbey(this.state, x, y)) {
+      this.activeRot = 0;
+      this.abbeyMode = false;
+      this.afterHumanAction();
     }
   }
 
@@ -326,11 +344,40 @@ export class GameUI {
   }
 
   afterHumanAction() {
+    if (this.autoSkipTimer) {
+      clearTimeout(this.autoSkipTimer);
+      this.autoSkipTimer = null;
+    }
     if (this.state.phase === PHASES.PLACE_TILE) {
       this.turnSnapshot = serializeState(this.state);
       saveAutosave(this.state);
     }
     this.refreshUI();
+    this._scheduleAutoSkipOrBot();
+  }
+
+  _scheduleAutoSkipOrBot() {
+    if (!this.state || this.state.phase === PHASES.GAME_OVER) return;
+    const activePlayer = this.state.players[this.state.currentPlayerIndex];
+    if (
+      !activePlayer?.isBot &&
+      (this.state.phase === PHASES.PLACE_FIGURE_OR_ACTION ||
+        this.state.phase === PHASES.TOWER_CAPTURE ||
+        this.state.phase === PHASES.ARROW_BONUS ||
+        this.state.phase === PHASES.WAGON_MOVE)
+    ) {
+      const legal = getLegalActionsForCurrentPhase(this.state);
+      if (legal.length === 0) {
+        this.autoSkipTimer = setTimeout(() => {
+          this.autoSkipTimer = null;
+          if (!this.state) return;
+          if (autoAdvanceIfNoActions(this.state)) {
+            this.afterHumanAction();
+          }
+        }, 350);
+        return;
+      }
+    }
     this._scheduleBotIfNeeded();
   }
 
@@ -385,30 +432,36 @@ export class GameUI {
     this._renderScoreboard();
     this._renderEventLog();
 
-    this.viewport.setState(s, this.activeRot, this.selectionBadges);
+    this.viewport.setState(s, this.activeRot, this.selectionBadges, this.abbeyMode);
   }
 
   _renderActivePreview() {
     const canvas = document.getElementById('preview-canvas');
     const ctx = canvas.getContext('2d');
     const dpr = window.devicePixelRatio || 1;
-    const size = 210;
+    const size = 288;
     canvas.width = size * dpr;
     canvas.height = size * dpr;
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.fillStyle = '#04060a';
     ctx.fillRect(0, 0, size, size);
 
-    const tileDef = this.state?.activeTile || (this.state?.lastPlaced ? getTile(this.state.board, this.state.lastPlaced.x, this.state.lastPlaced.y)?.def : null);
-    const rot = this.state?.activeTile ? this.activeRot : (this.state?.lastPlaced ? getTile(this.state.board, this.state.lastPlaced.x, this.state.lastPlaced.y)?.rot || 0 : 0);
+    const tileDef = this.abbeyMode
+      ? TILE_ABBEY
+      : this.state?.activeTile || (this.state?.lastPlaced ? getTile(this.state.board, this.state.lastPlaced.x, this.state.lastPlaced.y)?.def : null);
+    const rot = this.abbeyMode
+      ? 0
+      : this.state?.activeTile ? this.activeRot : (this.state?.lastPlaced ? getTile(this.state.board, this.state.lastPlaced.x, this.state.lastPlaced.y)?.rot || 0 : 0);
 
     document.getElementById('rot-label').textContent = `${rot * 90}°`;
     const descEl = document.getElementById('tile-desc');
 
     if (tileDef) {
-      const bmp = getCachedTileCanvas(tileDef, rot, this.viewport.glowMode, dpr);
+      const abbotEnabled = Boolean(this.state?.expansions?.abbot);
+      const bmp = getCachedTileCanvas(tileDef, rot, this.viewport.glowMode, dpr, abbotEnabled);
       ctx.drawImage(bmp, 0, 0, size, size);
-      descEl.textContent = `[${tileDef.id}] ${tileDef.description}`;
+      const desc = abbotEnabled ? tileDef.description : tileDef.description.replace(' + Garden', '');
+      descEl.textContent = `[${tileDef.id}] ${desc}`;
     } else {
       descEl.textContent = 'No active tile';
     }
@@ -454,19 +507,32 @@ export class GameUI {
       const info = document.createElement('div');
       info.style.color = '#94a3b8';
       info.style.fontSize = '11px';
-      info.textContent = 'Click a highlighted cyan ghost box on the board to place tile (R to rotate).';
+      info.textContent = this.abbeyMode
+        ? 'Abbey Mode: Click a gold dashed [ABBEY] hole on the board.'
+        : 'Click a highlighted cyan ghost box on the board to place tile (R to rotate).';
       panel.appendChild(info);
 
-      // Abbey reserve option
+      // Abbey reserve toggle button (REQ-UPD-AM-001)
       if (s.expansions.abbeyMayor && player.abbeyTile > 0 && s.riverDeck.length === 0) {
         const holes = getLegalPlacements(s, TILE_ABBEY);
-        for (const h of holes) {
-          addAction(`Place Abbey at (${h.x},${h.y})`, () => placeAbbey(s, h.x, h.y), {
-            wx: h.x * TILE_PX_SIZE,
-            wy: h.y * TILE_PX_SIZE,
-            color: '#facc15',
+        const btn = document.createElement('button');
+        btn.id = 'btn-abbey-mode';
+        btn.className = `btn${this.abbeyMode ? ' btn-accent active' : holes.length > 0 ? ' btn-accent' : ''}`;
+        if (holes.length === 0) {
+          btn.disabled = true;
+          btn.title = 'Requires an empty space surrounded on all 4 orthogonal sides (N, E, S, W)';
+          btn.textContent = '[A] Play Abbey Tile (No 4-sided hole)';
+        } else {
+          btn.textContent = this.abbeyMode
+            ? `[A] Cancel Abbey Mode (${holes.length} hole${holes.length > 1 ? 's' : ''})`
+            : `[A] Play Abbey Tile (${holes.length} hole${holes.length > 1 ? 's' : ''})`;
+          btn.disabled = !isHuman;
+          btn.addEventListener('click', () => {
+            this.abbeyMode = !this.abbeyMode;
+            this.refreshUI();
           });
         }
+        panel.appendChild(btn);
       }
     } else if (s.phase === PHASES.PLACE_FIGURE_OR_ACTION) {
       const acts = getLegalFigureActions(s);
@@ -479,6 +545,14 @@ export class GameUI {
         const wy = (pf.y - 0.5 + ay) * TILE_PX_SIZE;
         const tag = pf.isPortal ? ' (Portal)' : pf.triggersArrow ? ' (Arrow!)' : '';
         addAction(`${pf.kind} on ${pf.featureType}${tag}`, () => placeFigure(s, pf), { wx, wy });
+      }
+
+      for (const ar of acts.abbotRecalls) {
+        addAction(`Recall Abbot at (${ar.x},${ar.y}) (+${ar.score} pts)`, () => recallAbbot(s), {
+          wx: ar.x * TILE_PX_SIZE,
+          wy: ar.y * TILE_PX_SIZE - 26,
+          color: '#facc15',
+        });
       }
 
       for (const pe of acts.princessEvict) {
@@ -589,13 +663,14 @@ export class GameUI {
       top.innerHTML = `<span style="color:${p.color}">■ ${p.name}${p.isBot ? ' [AI]' : ''}</span><span>${p.score} pts</span>`;
 
       const parts = [`M:${p.meeples}`];
+      if (s.expansions.abbot) parts.push(`Abbot:${p.abbot}`);
       if (s.expansions.innsCathedrals) parts.push(`Big:${p.bigMeeple}`);
       if (s.expansions.tradersBuilders) {
         parts.push(`B:${p.builder} P:${p.pig}`);
         parts.push(`W:${p.tradeGoods.WINE}/G:${p.tradeGoods.GRAIN}/L:${p.tradeGoods.CLOTH}`);
       }
       if (s.expansions.abbeyMayor) {
-        parts.push(`Y:${p.mayor} b:${p.barn} Wg:${p.wagon} Ab:${p.abbeyTile}`);
+        parts.push(`Y:${p.mayor} b:${p.barn} Wg:${p.wagon} Abbey:${p.abbeyTile > 0 ? '1' : 'Used'}`);
       }
       if (s.expansions.tower) {
         parts.push(`Twr:${p.towerFloors} Pris:${p.prisoners.length}`);
@@ -633,6 +708,7 @@ export class GameUI {
       ? ' | Figures: ' + figs.map((f) => `${this.state.players[f.ownerId].name} ${f.kind}`).join(', ')
       : '';
     const twrText = tile.towerHeight > 0 ? ` | Tower H:${tile.towerHeight}${tile.towerCapped ? ' (Capped)' : ''}` : '';
-    bar.textContent = `(${tx}, ${ty}) [${tile.def.id}] ${tile.def.description}${twrText}${figText}`;
+    const desc = this.state.expansions?.abbot ? tile.def.description : tile.def.description.replace(' + Garden', '');
+    bar.textContent = `(${tx}, ${ty}) [${tile.def.id}] ${desc}${twrText}${figText}`;
   }
 }

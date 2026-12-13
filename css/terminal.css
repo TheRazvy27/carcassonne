@@ -298,8 +298,8 @@ body.crt-scanlines::after {
 }
 
 .sidebar {
-  flex: 0 0 330px;
-  width: 330px;
+  flex: 0 0 340px;
+  width: 340px;
   height: 100%;
   background: var(--panel);
   border-left: 1px solid var(--panel-border);
@@ -352,8 +352,8 @@ body.crt-scanlines::after {
 #preview-canvas {
   border: 1px solid #1e293b;
   background: #04060a;
-  width: 210px;
-  height: 210px;
+  width: 288px;
+  height: 288px;
 }
 
 .preview-controls {

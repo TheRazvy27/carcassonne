@@ -19,6 +19,7 @@ import {
 } from './graph.js';
 import {
   cleanupOrphanedHelpers,
+  applyFairyScoringBonus,
   returnFigureToSupply,
   scoreComponent,
   scoreFieldFarmers,
@@ -56,6 +57,7 @@ export function createGameState(config) {
   const seed = config.seed ?? String(Date.now());
   let rngState = hashSeed(seed);
   const expansions = {
+    abbot: config.expansions?.abbot !== undefined ? Boolean(config.expansions.abbot) : true,
     river: Boolean(config.expansions?.river),
     innsCathedrals: Boolean(config.expansions?.innsCathedrals),
     tradersBuilders: Boolean(config.expansions?.tradersBuilders),
@@ -85,6 +87,7 @@ export function createGameState(config) {
       isBot: Boolean(p.isBot),
       score: 0,
       meeples: 7,
+      abbot: expansions.abbot ? 1 : 0,
       bigMeeple: expansions.innsCathedrals ? 1 : 0,
       builder: expansions.tradersBuilders ? 1 : 0,
       pig: expansions.tradersBuilders ? 1 : 0,
@@ -318,6 +321,7 @@ function postTilePlacementHooks(state, placed) {
 export function getLegalFigureActions(state) {
   const actions = {
     placeFigures: [],  // { kind, x, y, featureId, featureType, isPortal, triggersArrow }
+    abbotRecalls: [],  // { figureId, x, y, featureId, featureType, score }
     princessEvict: [], // { figureId, ownerId, kind, x, y }
     barnCorners: [],   // { cx, cy }
     towerBuilds: [],   // { x, y, height }
@@ -331,13 +335,13 @@ export function getLegalFigureActions(state) {
   const placed = getTile(state.board, x, y);
   if (!placed) return actions;
 
-  const hasAnyNormalMeeple = player.meeples > 0 || player.bigMeeple > 0;
   const canPlaceAnyScoring =
-    player.meeples > 0 || player.bigMeeple > 0 || player.mayor > 0 || player.wagon > 0;
+    player.meeples > 0 || player.abbot > 0 || player.bigMeeple > 0 || player.mayor > 0 || player.wagon > 0;
 
   // 1. Standard placements on the just-placed tile
   for (const f of placed.def.features) {
     if (f.type === 'RIVER') continue;
+    if (f.type === 'GARDEN' && !state.expansions.abbot) continue;
     if (f.type === 'FIELD' && !state.options.enableFarmers) continue;
 
     const comp = traceFeature(state, x, y, f.id);
@@ -345,17 +349,26 @@ export function getLegalFigureActions(state) {
 
     const occupied = hasScoringFigure(comp);
     if (!occupied && canPlaceAnyScoring) {
-      if (player.meeples > 0) {
-        actions.placeFigures.push({ kind: 'MEEPLE', x, y, featureId: f.id, featureType: f.type, isPortal: false, triggersArrow: f.hasArrow });
-      }
-      if (player.bigMeeple > 0) {
-        actions.placeFigures.push({ kind: 'BIG_MEEPLE', x, y, featureId: f.id, featureType: f.type, isPortal: false, triggersArrow: f.hasArrow });
-      }
-      if (player.mayor > 0 && f.type === 'CITY') {
-        actions.placeFigures.push({ kind: 'MAYOR', x, y, featureId: f.id, featureType: f.type, isPortal: false, triggersArrow: f.hasArrow });
-      }
-      if (player.wagon > 0 && f.type !== 'FIELD') {
-        actions.placeFigures.push({ kind: 'WAGON', x, y, featureId: f.id, featureType: f.type, isPortal: false, triggersArrow: f.hasArrow });
+      if (f.type === 'GARDEN') {
+        if (player.abbot > 0) {
+          actions.placeFigures.push({ kind: 'ABBOT', x, y, featureId: f.id, featureType: f.type, isPortal: false, triggersArrow: f.hasArrow });
+        }
+      } else {
+        if (player.meeples > 0) {
+          actions.placeFigures.push({ kind: 'MEEPLE', x, y, featureId: f.id, featureType: f.type, isPortal: false, triggersArrow: f.hasArrow });
+        }
+        if (player.abbot > 0 && f.type === 'MONASTERY') {
+          actions.placeFigures.push({ kind: 'ABBOT', x, y, featureId: f.id, featureType: f.type, isPortal: false, triggersArrow: f.hasArrow });
+        }
+        if (player.bigMeeple > 0) {
+          actions.placeFigures.push({ kind: 'BIG_MEEPLE', x, y, featureId: f.id, featureType: f.type, isPortal: false, triggersArrow: f.hasArrow });
+        }
+        if (player.mayor > 0 && f.type === 'CITY') {
+          actions.placeFigures.push({ kind: 'MAYOR', x, y, featureId: f.id, featureType: f.type, isPortal: false, triggersArrow: f.hasArrow });
+        }
+        if (player.wagon > 0 && f.type !== 'FIELD') {
+          actions.placeFigures.push({ kind: 'WAGON', x, y, featureId: f.id, featureType: f.type, isPortal: false, triggersArrow: f.hasArrow });
+        }
       }
     }
 
@@ -387,19 +400,28 @@ export function getLegalFigureActions(state) {
     }
   }
 
-  // 2. Magic Portal global placement (REQ-EXP-PD-03)
+  // 2. Magic Portal global placement (REQ-EXP-PD-03, REQ-UPD-ABB-005)
   if (state.expansions.princessDragon && placed.def.hasPortal && canPlaceAnyScoring) {
     const comps = getAllComponents(state);
     for (const comp of comps) {
       if (comp.type === 'FIELD' && !state.options.enableFarmers) continue;
+      if (comp.type === 'GARDEN' && !state.expansions.abbot) continue;
       if (comp.isComplete || hasScoringFigure(comp)) continue;
-      // Pick first node of component as anchor
       const firstNode = comp.nodes.values().next().value;
       const [nx, ny] = firstNode.split(':')[0].split(',').map(Number);
       const fid = firstNode.split(':')[1];
       if (nx === x && ny === y) continue; // already covered above
-      if (player.meeples > 0) {
-        actions.placeFigures.push({ kind: 'MEEPLE', x: nx, y: ny, featureId: fid, featureType: comp.type, isPortal: true, triggersArrow: false });
+      if (comp.type === 'GARDEN') {
+        if (player.abbot > 0) {
+          actions.placeFigures.push({ kind: 'ABBOT', x: nx, y: ny, featureId: fid, featureType: comp.type, isPortal: true, triggersArrow: false });
+        }
+      } else {
+        if (player.meeples > 0) {
+          actions.placeFigures.push({ kind: 'MEEPLE', x: nx, y: ny, featureId: fid, featureType: comp.type, isPortal: true, triggersArrow: false });
+        }
+        if (player.abbot > 0 && comp.type === 'MONASTERY') {
+          actions.placeFigures.push({ kind: 'ABBOT', x: nx, y: ny, featureId: fid, featureType: comp.type, isPortal: true, triggersArrow: false });
+        }
       }
     }
   }
@@ -439,13 +461,29 @@ export function getLegalFigureActions(state) {
   if (state.expansions.princessDragon) {
     for (const fig of state.figures) {
       if (fig.ownerId === player.id && !fig.isTowerCap) {
+        if (state.fairyTarget && state.fairyTarget.figureId === fig.id) continue;
         actions.fairyMoves.push({ figureId: fig.id, kind: fig.kind, x: fig.x, y: fig.y });
       }
     }
   }
 
-  // Silence unused variable warning if any
-  void hasAnyNormalMeeple;
+  // 6. Abbot early recall (REQ-UPD-ABB-008)
+  if (state.expansions.abbot) {
+    const abbotFig = state.figures.find((f) => f.ownerId === player.id && f.kind === 'ABBOT');
+    if (abbotFig) {
+      const comp = traceFeature(state, abbotFig.x, abbotFig.y, abbotFig.featureId);
+      const pts = comp ? 1 + comp.neighborCount : 1;
+      actions.abbotRecalls.push({
+        figureId: abbotFig.id,
+        x: abbotFig.x,
+        y: abbotFig.y,
+        featureId: abbotFig.featureId,
+        featureType: comp ? comp.type : 'MONASTERY',
+        score: pts,
+      });
+    }
+  }
+
   return actions;
 }
 
@@ -460,6 +498,8 @@ export function placeFigure(state, { kind, x, y, featureId }) {
   if (!tile) return false;
   const fDef = tile.def.features.find((f) => f.id === featureId);
   if (!fDef) return false;
+  if (fDef.type === 'GARDEN' && (!state.expansions.abbot || kind !== 'ABBOT')) return false;
+  if (kind === 'ABBOT' && fDef.type !== 'MONASTERY' && fDef.type !== 'GARDEN') return false;
 
   // Deduct from supply
   if (!deductFigureFromSupply(player, kind)) return false;
@@ -506,6 +546,7 @@ export function placeFigure(state, { kind, x, y, featureId }) {
 function deductFigureFromSupply(player, kind) {
   switch (kind) {
     case 'MEEPLE': if (player.meeples <= 0) return false; player.meeples--; return true;
+    case 'ABBOT': if (player.abbot <= 0) return false; player.abbot--; return true;
     case 'BIG_MEEPLE': if (player.bigMeeple <= 0) return false; player.bigMeeple--; return true;
     case 'BUILDER': if (player.builder <= 0) return false; player.builder--; return true;
     case 'PIG': if (player.pig <= 0) return false; player.pig--; return true;
@@ -513,6 +554,27 @@ function deductFigureFromSupply(player, kind) {
     case 'WAGON': if (player.wagon <= 0) return false; player.wagon--; return true;
     default: return false;
   }
+}
+
+/**
+ * Early recall of the active player's Abbot (REQ-UPD-ABB-008).
+ */
+export function recallAbbot(state) {
+  if (state.phase !== PHASES.PLACE_FIGURE_OR_ACTION || !state.expansions.abbot) return false;
+  const player = state.players[state.currentPlayerIndex];
+  const abbotFig = state.figures.find((f) => f.ownerId === player.id && f.kind === 'ABBOT');
+  if (!abbotFig) return false;
+
+  const comp = traceFeature(state, abbotFig.x, abbotFig.y, abbotFig.featureId);
+  const pts = comp ? 1 + comp.neighborCount : 1;
+  player.score += pts;
+  state.historyLog.push(`Turn ${state.turn}: ${player.name} recalled Abbot at (${abbotFig.x}, ${abbotFig.y}) for +${pts} pts.`);
+
+  applyFairyScoringBonus(state, [abbotFig], 'ABBOT_RECALL');
+  returnFigureToSupply(state, abbotFig);
+
+  afterFigureOrAction(state);
+  return true;
 }
 
 /**
@@ -530,11 +592,30 @@ export function resolveArrowBonus(state, choice) {
 
   const { x, y, featureId } = choice;
   const comp = traceFeature(state, x, y, featureId);
-  if (!comp || comp.isComplete || player.meeples <= 0) return false;
+  if (!comp || comp.isComplete) return false;
 
-  if (state.arrowAction === 'GLOBAL' && hasScoringFigure(comp)) return false;
-  if (state.arrowAction === 'REINFORCE') {
-    if (comp.type === 'MONASTERY' || !hasScoringFigure(comp)) return false;
+  if (state.arrowAction === 'GLOBAL') {
+    if (hasScoringFigure(comp)) return false;
+    if (comp.type === 'GARDEN') {
+      if (!state.expansions.abbot || player.abbot <= 0) return false;
+      player.abbot--;
+      state.figures.push({
+        id: state.nextFigureId++,
+        ownerId: player.id,
+        kind: 'ABBOT',
+        x,
+        y,
+        featureId,
+        isTowerCap: false,
+      });
+      state.historyLog.push(`Turn ${state.turn}: ${player.name} used Festive Arrow (GLOBAL) to place Abbot at (${x}, ${y}).`);
+      state.arrowAction = null;
+      afterFigureOrAction(state);
+      return true;
+    }
+    if (player.meeples <= 0) return false;
+  } else if (state.arrowAction === 'REINFORCE') {
+    if (comp.type === 'MONASTERY' || comp.type === 'GARDEN' || !hasScoringFigure(comp) || player.meeples <= 0) return false;
   }
 
   player.meeples--;
@@ -558,13 +639,21 @@ export function resolveArrowBonus(state, choice) {
  */
 export function getArrowBonusTargets(state) {
   if (state.phase !== PHASES.ARROW_BONUS) return [];
+  const player = state.players[state.currentPlayerIndex];
   const targets = [];
   const comps = getAllComponents(state);
   for (const comp of comps) {
     if (comp.isComplete) continue;
     if (comp.type === 'FIELD' && !state.options.enableFarmers) continue;
-    if (state.arrowAction === 'GLOBAL' && hasScoringFigure(comp)) continue;
-    if (state.arrowAction === 'REINFORCE' && (comp.type === 'MONASTERY' || !hasScoringFigure(comp))) continue;
+    if (comp.type === 'GARDEN' && !state.expansions.abbot) continue;
+    if (state.arrowAction === 'GLOBAL') {
+      if (hasScoringFigure(comp)) continue;
+      if (comp.type === 'GARDEN' && player.abbot <= 0) continue;
+      if (comp.type !== 'GARDEN' && player.meeples <= 0) continue;
+    }
+    if (state.arrowAction === 'REINFORCE') {
+      if (comp.type === 'MONASTERY' || comp.type === 'GARDEN' || !hasScoringFigure(comp) || player.meeples <= 0) continue;
+    }
     const firstNode = comp.nodes.values().next().value;
     const [nx, ny] = firstNode.split(':')[0].split(',').map(Number);
     const fid = firstNode.split(':')[1];
@@ -708,6 +797,7 @@ export function captureTowerTarget(state, figureId) {
 function giveFigureBackToPlayer(player, kind) {
   switch (kind) {
     case 'MEEPLE': player.meeples++; break;
+    case 'ABBOT': player.abbot++; break;
     case 'BIG_MEEPLE': player.bigMeeple++; break;
     case 'BUILDER': player.builder++; break;
     case 'PIG': player.pig++; break;
@@ -901,13 +991,13 @@ function resolveScoringAndEndTurn(state) {
     }
   }
 
-  // 2. Check Monasteries/Abbeys in the 3x3 neighborhood around (x, y)
+  // 2. Check Monasteries/Abbeys/Gardens in the 3x3 neighborhood around (x, y)
   for (let dx = -1; dx <= 1; dx++) {
     for (let dy = -1; dy <= 1; dy++) {
       const mt = getTile(state.board, x + dx, y + dy);
       if (!mt) continue;
       for (const f of mt.def.features) {
-        if (f.type !== 'MONASTERY') continue;
+        if (f.type !== 'MONASTERY' && (f.type !== 'GARDEN' || !state.expansions.abbot)) continue;
         const comp = traceFeature(state, mt.x, mt.y, f.id);
         if (!comp || !comp.isComplete || scoredRoots.has(comp.rootKey)) continue;
         scoredRoots.add(comp.rootKey);
@@ -1019,7 +1109,7 @@ export function endGameScoring(state) {
   const comps = getAllComponents(state);
 
   for (const comp of comps) {
-    if (comp.type === 'ROAD' || comp.type === 'CITY' || comp.type === 'MONASTERY') {
+    if (comp.type === 'ROAD' || comp.type === 'CITY' || comp.type === 'MONASTERY' || comp.type === 'GARDEN') {
       if (!comp.isComplete && comp.figures.length > 0) {
         scoreComponent(state, comp, true, null);
       }
@@ -1067,6 +1157,68 @@ export function endGameScoring(state) {
   state.phase = PHASES.GAME_OVER;
   const winnerNames = state.winners.map((id) => state.players[id].name).join(', ');
   state.historyLog.push(`Game Over! Winner(s): ${winnerNames} with ${bestScore} pts.`);
+}
+
+/**
+ * Single authoritative helper enumerating all genuinely executable non-skip actions
+ * for the active player in the current phase (REQ-UPD-TURN-001 & REQ-UPD-TURN-002).
+ */
+export function getLegalActionsForCurrentPhase(state) {
+  const list = [];
+  const player = state.players[state.currentPlayerIndex];
+  if (!player) return list;
+
+  if (state.phase === PHASES.PLACE_FIGURE_OR_ACTION) {
+    const acts = getLegalFigureActions(state);
+    for (const a of acts.placeFigures) list.push({ type: 'PLACE_FIGURE', ...a });
+    for (const a of acts.abbotRecalls) list.push({ type: 'RECALL_ABBOT', ...a });
+    for (const a of acts.princessEvict) list.push({ type: 'PRINCESS_EVICT', ...a });
+    for (const a of acts.barnCorners) list.push({ type: 'PLACE_BARN', ...a });
+    for (const a of acts.towerBuilds) list.push({ type: 'TOWER_BUILD', ...a });
+    for (const a of acts.towerCaps) list.push({ type: 'TOWER_CAP', ...a });
+    for (const a of acts.fairyMoves) list.push({ type: 'FAIRY_MOVE', ...a });
+    if (state.expansions.tower && player.score >= 3) {
+      for (const other of state.players) {
+        if (other.id !== player.id && other.prisoners.some((p) => p.ownerId === player.id)) {
+          list.push({ type: 'RANSOM_PRISONER', captorId: other.id });
+        }
+      }
+    }
+  } else if (state.phase === PHASES.TOWER_CAPTURE && state.pendingTowerPos) {
+    const tile = getTile(state.board, state.pendingTowerPos.x, state.pendingTowerPos.y);
+    const targets = tile ? getTowerCaptureTargets(state, state.pendingTowerPos.x, state.pendingTowerPos.y, tile.towerHeight) : [];
+    for (const t of targets) list.push({ type: 'TOWER_CAPTURE', figureId: t.id });
+  } else if (state.phase === PHASES.ARROW_BONUS) {
+    for (const t of getArrowBonusTargets(state)) list.push({ type: 'ARROW_BONUS', ...t });
+  } else if (state.phase === PHASES.WAGON_MOVE) {
+    for (const t of getWagonMoveTargets(state)) list.push({ type: 'WAGON_MOVE', ...t });
+  }
+
+  return list;
+}
+
+/**
+ * Automatically skip optional figure/action/sub-phases when 0 legal actions exist (REQ-UPD-TURN-003).
+ * Returns true if an auto-skip was performed.
+ */
+export function autoAdvanceIfNoActions(state) {
+  if (
+    state.phase !== PHASES.PLACE_FIGURE_OR_ACTION &&
+    state.phase !== PHASES.TOWER_CAPTURE &&
+    state.phase !== PHASES.ARROW_BONUS &&
+    state.phase !== PHASES.WAGON_MOVE
+  ) {
+    return false;
+  }
+  const legal = getLegalActionsForCurrentPhase(state);
+  if (legal.length > 0) return false;
+
+  state.historyLog.push(`Turn ${state.turn}: No valid actions available — turn ended automatically.`);
+  if (state.phase === PHASES.PLACE_FIGURE_OR_ACTION) return skipFigureAction(state);
+  if (state.phase === PHASES.TOWER_CAPTURE) return captureTowerTarget(state, null);
+  if (state.phase === PHASES.ARROW_BONUS) return resolveArrowBonus(state, { skip: true });
+  if (state.phase === PHASES.WAGON_MOVE) return moveWagon(state, { skip: true });
+  return false;
 }
 
 /**

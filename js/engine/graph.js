@@ -33,8 +33,8 @@ export function traceFeature(state, startX, startY, startFeatureId) {
   let hasInn = false;
   const tradeGoods = { WINE: 0, GRAIN: 0, CLOTH: 0 };
 
-  // Monastery / Abbey is self-contained on a single tile
-  if (type === 'MONASTERY') {
+  // Monastery / Abbey / Garden is self-contained on a single tile
+  if (type === 'MONASTERY' || type === 'GARDEN') {
     const tKey = coordKey(startX, startY);
     tiles.add(tKey);
     visitedNodes.add(nodeKey(startX, startY, startFeatureId));
@@ -214,6 +214,7 @@ export function getAllComponents(state) {
     const [x, y] = tKey.split(',').map(Number);
     for (const f of tile.def.features) {
       if (f.type === 'RIVER') continue;
+      if (f.type === 'GARDEN' && !state.expansions?.abbot) continue;
       const nKey = nodeKey(x, y, f.id);
       if (visited.has(nKey)) continue;
       const comp = traceFeature(state, x, y, f.id);

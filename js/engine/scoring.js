@@ -10,6 +10,7 @@ export function getFigureStrength(kind, cityShieldCount = 0) {
   switch (kind) {
     case 'MEEPLE':
     case 'WAGON':
+    case 'ABBOT':
       return 1;
     case 'BIG_MEEPLE':
       return 2;
@@ -58,6 +59,7 @@ export function returnFigureToSupply(state, fig) {
   if (!player) return;
   switch (fig.kind) {
     case 'MEEPLE': player.meeples++; break;
+    case 'ABBOT': player.abbot++; break;
     case 'BIG_MEEPLE': player.bigMeeple++; break;
     case 'BUILDER': player.builder++; break;
     case 'PIG': player.pig++; break;
@@ -110,7 +112,7 @@ export function calculateFeaturePoints(comp, isEndGame = false) {
     if (isEndGame) return comp.hasCathedral ? 0 : (tiles + shields);
     return comp.hasCathedral ? (tiles * 3 + shields * 3) : (tiles * 2 + shields * 2);
   }
-  if (comp.type === 'MONASTERY') {
+  if (comp.type === 'MONASTERY' || comp.type === 'GARDEN') {
     return 1 + comp.neighborCount;
   }
   return 0;
