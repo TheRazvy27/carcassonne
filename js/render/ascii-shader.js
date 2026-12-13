@@ -15,7 +15,7 @@ export const BASE_CELL_W = 8;
 export const BASE_CELL_H = 16;
 export const TILE_PX_SIZE = COLS * BASE_CELL_W; // 384x384 logical px per tile at 1.0x
 
-const FONT_FAMILY = '"SF Mono", "Menlo", "Monaco", "Courier New", monospace';
+const FONT_FAMILY = '"SF Mono", "JetBrains Mono", "Cascadia Mono", "Consolas", "Menlo", "DejaVu Sans Mono", "Roboto Mono", monospace';
 
 // Material IDs
 const MAT = {

@@ -1,10 +1,10 @@
-# Carcassonne ASCII — 48×24 Hi-Res Colored Terminal Edition
+# Carcassonne ASCII — Offline & Self-Hosted Browser Edition
 
-An offline, zero-dependency macOS browser-based implementation of **Carcassonne** rendered as dense, multi-shaded **`48×24` colored ASCII art** on an HTML5 HiDPI `<canvas>`.
+A cross-platform, zero-dependency browser implementation of **Carcassonne** rendered as dense, multi-shaded **`48×24` colored ASCII art** on an HTML5 HiDPI `<canvas>` — playable on **Windows, macOS, Linux, iOS, and Android** (solo, local hotseat, LAN Wi-Fi, or remote over the Internet).
 
 ## Features
 
-- **48×24 Procedural Colored ASCII Shader:** `192×192` supersampled scene painter quantized into `48×24` material-aware colored ASCII tiles (`1,152` glyphs/tile) with offscreen caching, directional lighting, `3×3`/`5×3` multi-character figure sprites, toggleable **CRT Glow / Phosphor Bloom**, and subtle ambient animations.
+- **48×24 Procedural Colored ASCII Renderer:** `192×192` supersampled scene painter quantized into `48×24` material-aware colored ASCII tiles (`1,152` glyphs/tile) with offscreen caching, `3×3`/`5×3` multi-character figure sprites, toggleable **CRT Glow / Phosphor Bloom**, and subtle ambient animations.
 - **Complete 201-Tile Catalog & 12-Port Topology:**
   - **Base Game** (`72` tiles, including `8` Garden variants)
   - **The Abbot & Gardens** (default ON)
@@ -15,52 +15,78 @@ An offline, zero-dependency macOS browser-based implementation of **Carcassonne*
   - **The Tower** (`18` tiles)
   - **Abbey & Mayor** (`12` draw tiles + `1` Abbey reserve tile/player)
   - **20th Anniversary Expansion** (`15` tiles)
-- **2–6 Players:** Mix Human players and Heuristic AI Bots, with independent expansion toggles, seedable PRNG, `localStorage` autosave, and JSON save export/import.
+- **Zero-Infrastructure Multiplayer:** Self-hosted Python 3.8+ relay server (`server.py`) with Host-authoritative rules validation, anti-peek deck sanitization, auto-reconnect, and optional `cloudflared` public tunnel links.
+- **Mobile Touch UI:** Responsive layout with 1-finger pan, 2-finger pinch-to-zoom, tap-to-preview + confirm, bottom action dock, and slide-up drawer.
 
-## Requirements & Dependencies
+---
 
-- **Zero npm/bundler dependencies** (pure HTML5, CSS3, and Vanilla ES6 Modules).
-- **macOS `/usr/bin/python3`** (included with macOS) to serve static files locally, since browsers block ES6 module imports over `file://`.
-- **Modern Browser:** Safari, Chrome, Brave, Firefox, or Arc.
-- **For Automated Tests (optional):** macOS built-in JavaScriptCore (`jsc`) or Node.js.
+## Quick Start — Single-Player / Local Hotseat
 
-## How to Launch
+**Requirement:** Python **3.8+** (zero `pip` or `npm` packages to install).
 
-### Option 1: macOS Launcher (Recommended)
-Double-click **`play-mac.command`** in Finder, or run it in Terminal:
+- **Windows:** Double-click **`start-game.bat`** (or run `python server.py` in Command Prompt / PowerShell)
+- **macOS:** Double-click **`start-game.command`** (or run `python3 server.py` in Terminal)
+- **Linux:** Run **`./start-game.sh`** (or `python3 server.py`)
 
-```bash
-./play-mac.command
-```
+Your browser will open `http://localhost:8080`. Select **Local Game**, configure 2–6 Human/AI Bot players and expansions, and click **▶ START NEW MATCH**.
 
-This starts a local Python HTTP server on `http://localhost:8080` (or the next available port) and opens the game in your default browser. Press `Ctrl+C` in Terminal when finished to stop the server.
+---
 
-### Option 2: Manual Static Server
-```bash
-python3 -m http.server 8080 --bind 127.0.0.1
-```
-Then open `http://127.0.0.1:8080` in your browser.
+## Going Multiplayer — Step-by-Step
 
-## Controls & Shortcuts
+### Option A: Same Wi-Fi (LAN)
+1. Start the game with `start-game.bat` / `start-game.command` / `./start-game.sh`.
+2. Click **Host Multiplayer Room**.
+3. Click **Copy Invite Link** (or **Copy LAN Link** if hosting from `localhost`) to copy `http://<your-lan-ip>:8080/?room=CODE`.
+4. Friends on the same Wi-Fi (on laptops or phones!) open that link to join your lobby directly.
 
+### Option B: Remote Over the Internet (via `cloudflared` — Free, No Account, No Port Forwarding)
+
+**One-time install of `cloudflared`:**
+- **Windows:** `winget install -e --id Cloudflare.cloudflared`
+- **macOS:** `brew install cloudflared`
+- **Linux:** Install via Cloudflare's package repository, `pacman -S cloudflared`, or download the binary from [Cloudflare Releases](https://github.com/cloudflare/cloudflared/releases).
+
+**Launching with a public link:**
+- **Automatic (Recommended):** Double-click **`start-online.bat`** / **`start-online.command`** / **`./start-online.sh`** (or run `python3 server.py --public`). Once you click **Host Multiplayer Room**, the lobby automatically displays your public `https://*.trycloudflare.com/?room=CODE` invite link!
+- **Manual (2 Terminals):**
+  1. Run `python3 server.py` in Terminal 1.
+  2. Run `cloudflared tunnel --url http://localhost:8080` in Terminal 2.
+  3. Open the printed `https://*.trycloudflare.com` URL in your browser and click **Host Multiplayer Room**.
+
+> **Security Note:** Closing the terminal (`Ctrl+C`) immediately shuts down both the local game server and the temporary `cloudflared` tunnel URL.
+
+---
+
+## Controls
+
+### Mobile / Touch
+- **Pan Board:** 1-finger drag
+- **Zoom:** 2-finger pinch (`0.25×` – `2.6×`)
+- **Place Tile:** Tap a highlighted ghost slot to preview it in place, use **`↺`** / **`↻`** in the bottom dock to rotate, then tap **`✓ Place`** (or tap the same slot again)
+- **Scores / Log / Menu:** Tap the top-bar drawer tabs
+
+### Desktop Keyboard & Mouse
 - **Rotate Tile:** `R` (clockwise) / `Shift+R` (counter-clockwise)
-- **Place Tile / Action:** Click highlighted cyan ghost boxes (or gold `[ABBEY]` holes in Abbey mode)
+- **Place Tile:** Click any highlighted cyan ghost box (or gold `[ABBEY]` hole in Abbey mode)
 - **Select Figure / Action Slot:** `1–9` keys or click numbered badges on the board
 - **Skip Figure / Confirm:** `Space` or `Enter`
-- **Pan Board:** Click-and-drag, `WASD`, or Arrow keys
-- **Zoom (`0.25×` – `2.6×`):** Mouse scroll wheel, `+`, or `-`
-- **Recenter on `(0,0)`:** `0`
-- **Undo Current Turn:** `U`
-- **Legend & Shortcuts Modal:** `H`
+- **Pan / Zoom:** Click-and-drag, `WASD` / Arrows, Scroll wheel, `+` / `-`, and `0` to recenter on `(0,0)`
+- **Undo Turn (Local only):** `U`
+- **Legend & Help:** `H`
 
-## Running Headless Engine Tests
+---
 
-Using macOS built-in JavaScriptCore (`jsc`):
+## Running Automated Tests
+
+**Engine & Rules Suite (Node.js or JavaScriptCore):**
 ```bash
+node tests/engine.test.mjs
+# or on macOS without Node:
 /System/Library/Frameworks/JavaScriptCore.framework/Versions/Current/Helpers/jsc -m tests/engine.test.mjs
 ```
 
-Or using Node.js:
+**Multiplayer Server & Static Serving Suite (Python 3):**
 ```bash
-node tests/engine.test.mjs
+python3 tests/server.test.py
 ```

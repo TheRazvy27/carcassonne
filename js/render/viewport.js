@@ -10,34 +10,46 @@ import {
   TILE_PX_SIZE,
 } from './ascii-shader.js';
 
+const FONT_FAMILY =
+  '"SF Mono", "JetBrains Mono", "Cascadia Mono", "Consolas", "Menlo", "DejaVu Sans Mono", "Roboto Mono", monospace';
+
 export class BoardViewport {
   constructor(canvas, callbacks) {
     this.canvas = canvas;
     this.ctx = canvas.getContext('2d');
     this.callbacks = callbacks || {};
 
-    this.panX = 0; // world center offset in px
+    this.panX = 0;
     this.panY = 0;
     this.zoom = 0.7;
     this.minZoom = 0.25;
     this.maxZoom = 2.6;
 
-    this.glowMode = true;
+    const isSmallTouch =
+      typeof window !== 'undefined' &&
+      window.innerWidth <= 900 &&
+      (navigator.maxTouchPoints > 0 || window.matchMedia?.('(pointer: coarse)')?.matches);
+
+    this.glowMode = !isSmallTouch;
     this.animateAmbient = true;
     this.showLegalHints = true;
+    this.inputLocked = false;
 
     this.state = null;
     this.activeRot = 0;
     this.abbeyMode = false;
     this.abbeyPlacements = [];
     this.legalPlacements = [];
-    this.selectionBadges = []; // { id, label, wx, wy, action }
+    this.selectionBadges = [];
     this.hoveredTile = null;
     this.hoveredGhost = null;
+    this.selectedGhost = null; // { x, y } locked tap-to-preview slot for touch
 
-    this._dragging = false;
+    this._pointers = new Map();
+    this._dragStart = null;
     this._dragMoved = false;
-    this._lastMouse = { x: 0, y: 0 };
+    this._pinchStartDist = null;
+    this._pinchStartZoom = 1;
     this._animFrame = null;
     this._startTime = performance.now();
 
@@ -46,11 +58,13 @@ export class BoardViewport {
   }
 
   resize() {
-    const rect = this.canvas.parentElement.getBoundingClientRect();
-    const dpr = window.devicePixelRatio || 1;
+    const parent = this.canvas.parentElement;
+    if (!parent) return;
+    const rect = parent.getBoundingClientRect();
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
     this.dpr = dpr;
-    this.width = Math.max(300, rect.width);
-    this.height = Math.max(300, rect.height);
+    this.width = Math.max(200, rect.width);
+    this.height = Math.max(200, rect.height);
     this.canvas.width = Math.floor(this.width * dpr);
     this.canvas.height = Math.floor(this.height * dpr);
     this.canvas.style.width = `${this.width}px`;
@@ -71,21 +85,55 @@ export class BoardViewport {
     this.panY = worldBeforeY - (pivotScreenY - this.height / 2) / this.zoom;
   }
 
-  setState(state, activeRot, selectionBadges = [], abbeyMode = false) {
+  setState(state, activeRot, selectionBadges = [], abbeyMode = false, inputLocked = false) {
     this.state = state;
     this.activeRot = activeRot;
     this.abbeyMode = abbeyMode;
+    this.inputLocked = inputLocked;
     this.selectionBadges = selectionBadges;
-    if (state && state.phase === PHASES.PLACE_TILE && state.activeTile) {
+
+    if (state && state.phase === PHASES.PLACE_TILE && state.activeTile && !inputLocked) {
       this.legalPlacements = getLegalPlacements(state, state.activeTile);
       this.abbeyPlacements = abbeyMode ? getLegalPlacements(state, TILE_ABBEY) : [];
     } else {
       this.legalPlacements = [];
       this.abbeyPlacements = [];
+      this.selectedGhost = null;
+    }
+
+    if (this.selectedGhost) {
+      const stillValid = abbeyMode
+        ? this.abbeyPlacements.some((p) => p.x === this.selectedGhost.x && p.y === this.selectedGhost.y)
+        : this.legalPlacements.some((p) => p.x === this.selectedGhost.x && p.y === this.selectedGhost.y);
+      if (!stillValid) this.selectedGhost = null;
     }
   }
 
+  confirmSelectedGhost() {
+    if (!this.selectedGhost || this.inputLocked) return false;
+    const { x, y } = this.selectedGhost;
+    if (this.abbeyMode) {
+      const match = this.abbeyPlacements.find((p) => p.x === x && p.y === y);
+      if (match && this.callbacks.onPlaceAbbey) {
+        this.selectedGhost = null;
+        this.callbacks.onPlaceAbbey(x, y);
+        return true;
+      }
+      return false;
+    }
+    const match = this.legalPlacements.find(
+      (p) => p.x === x && p.y === y && p.rot === this.activeRot
+    );
+    if (match && this.callbacks.onPlaceTile) {
+      this.selectedGhost = null;
+      this.callbacks.onPlaceTile(x, y, this.activeRot);
+      return true;
+    }
+    return false;
+  }
+
   startLoop() {
+    if (this._animFrame) cancelAnimationFrame(this._animFrame);
     const loop = (now) => {
       this.render(now);
       this._animFrame = requestAnimationFrame(loop);
@@ -94,7 +142,10 @@ export class BoardViewport {
   }
 
   stopLoop() {
-    if (this._animFrame) cancelAnimationFrame(this._animFrame);
+    if (this._animFrame) {
+      cancelAnimationFrame(this._animFrame);
+      this._animFrame = null;
+    }
   }
 
   screenToWorld(sx, sy) {
@@ -111,25 +162,49 @@ export class BoardViewport {
   _bindEvents() {
     window.addEventListener('resize', () => this.resize());
 
-    this.canvas.addEventListener('mousedown', (e) => {
-      if (e.button !== 0) return;
-      this._dragging = true;
-      this._dragMoved = false;
-      this._lastMouse = { x: e.clientX, y: e.clientY };
+    // Unified Pointer Events for Mouse + Touch (1-finger pan, 2-finger pinch)
+    this.canvas.addEventListener('pointerdown', (e) => {
+      if (e.pointerType === 'mouse' && e.button !== 0) return;
+      this.canvas.setPointerCapture?.(e.pointerId);
+      this._pointers.set(e.pointerId, { x: e.clientX, y: e.clientY, type: e.pointerType });
+
+      if (this._pointers.size === 1) {
+        this._dragStart = { x: e.clientX, y: e.clientY };
+        this._dragMoved = false;
+        this._pinchStartDist = null;
+      } else if (this._pointers.size === 2) {
+        const pts = Array.from(this._pointers.values());
+        this._pinchStartDist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
+        this._pinchStartZoom = this.zoom;
+        this._dragMoved = true;
+      }
     });
 
-    window.addEventListener('mousemove', (e) => {
+    this.canvas.addEventListener('pointermove', (e) => {
       const rect = this.canvas.getBoundingClientRect();
       const sx = e.clientX - rect.left;
       const sy = e.clientY - rect.top;
 
-      if (this._dragging) {
-        const dx = e.clientX - this._lastMouse.x;
-        const dy = e.clientY - this._lastMouse.y;
-        if (Math.abs(dx) > 3 || Math.abs(dy) > 3) this._dragMoved = true;
-        this.panX -= dx / this.zoom;
-        this.panY -= dy / this.zoom;
-        this._lastMouse = { x: e.clientX, y: e.clientY };
+      if (this._pointers.has(e.pointerId)) {
+        const prev = this._pointers.get(e.pointerId);
+        this._pointers.set(e.pointerId, { x: e.clientX, y: e.clientY, type: e.pointerType });
+
+        if (this._pointers.size === 1 && this._dragStart) {
+          const totalDist = Math.hypot(e.clientX - this._dragStart.x, e.clientY - this._dragStart.y);
+          if (totalDist > 10) this._dragMoved = true;
+          if (this._dragMoved) {
+            this.panX -= (e.clientX - prev.x) / this.zoom;
+            this.panY -= (e.clientY - prev.y) / this.zoom;
+          }
+        } else if (this._pointers.size === 2 && this._pinchStartDist) {
+          const pts = Array.from(this._pointers.values());
+          const dist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
+          const midX = (pts[0].x + pts[1].x) / 2 - rect.left;
+          const midY = (pts[0].y + pts[1].y) / 2 - rect.top;
+          if (this._pinchStartDist > 10) {
+            this.setZoom(this._pinchStartZoom * (dist / this._pinchStartDist), midX, midY);
+          }
+        }
       }
 
       if (this.state && sx >= 0 && sx <= this.width && sy >= 0 && sy <= this.height) {
@@ -140,15 +215,12 @@ export class BoardViewport {
           this.callbacks.onHoverTile(this.hoveredTile, tx, ty);
         }
 
-        if (this.state.phase === PHASES.PLACE_TILE) {
+        if (this.state.phase === PHASES.PLACE_TILE && !this.inputLocked) {
           if (this.abbeyMode) {
-            const match = this.abbeyPlacements.find((p) => p.x === tx && p.y === ty);
-            this.hoveredGhost = match || null;
+            this.hoveredGhost = this.abbeyPlacements.find((p) => p.x === tx && p.y === ty) || null;
           } else {
-            const match = this.legalPlacements.find(
-              (p) => p.x === tx && p.y === ty && p.rot === this.activeRot
-            );
-            this.hoveredGhost = match || null;
+            this.hoveredGhost =
+              this.legalPlacements.find((p) => p.x === tx && p.y === ty && p.rot === this.activeRot) || null;
           }
         } else {
           this.hoveredGhost = null;
@@ -156,9 +228,12 @@ export class BoardViewport {
       }
     });
 
-    window.addEventListener('mouseup', (e) => {
-      if (!this._dragging) return;
-      this._dragging = false;
+    const endPointer = (e) => {
+      const wasTracked = this._pointers.has(e.pointerId);
+      const pointerType = this._pointers.get(e.pointerId)?.type || e.pointerType;
+      this._pointers.delete(e.pointerId);
+      if (this._pointers.size < 2) this._pinchStartDist = null;
+      if (!wasTracked || this._pointers.size > 0) return;
       if (this._dragMoved) return;
 
       const rect = this.canvas.getBoundingClientRect();
@@ -166,8 +241,11 @@ export class BoardViewport {
       const sy = e.clientY - rect.top;
       if (sx < 0 || sx > this.width || sy < 0 || sy > this.height) return;
 
-      this._handleClick(sx, sy);
-    });
+      this._handleTapOrClick(sx, sy, pointerType === 'touch');
+    };
+
+    this.canvas.addEventListener('pointerup', endPointer);
+    this.canvas.addEventListener('pointercancel', endPointer);
 
     this.canvas.addEventListener(
       'wheel',
@@ -183,14 +261,22 @@ export class BoardViewport {
     );
   }
 
-  _handleClick(sx, sy) {
+  _handleTapOrClick(sx, sy, isTouch) {
     if (!this.state) return;
     const { wx, wy, tx, ty } = this.screenToWorld(sx, sy);
 
-    // 1. Check selection badges first (figure slots, dragon moves, tower builds, barn corners)
+    // Inspect tile on tap even when input is locked
+    const tappedTile = getTile(this.state.board, tx, ty);
+    if (this.callbacks.onHoverTile) {
+      this.callbacks.onHoverTile(tappedTile || null, tx, ty);
+    }
+
+    if (this.inputLocked) return;
+
+    // 1. Check selection badges (>= 44px effective hit radius)
     if (this.selectionBadges.length > 0) {
       let bestBadge = null;
-      let bestDist = 48 / this.zoom;
+      let bestDist = Math.max(44, 54 / this.zoom);
       for (const b of this.selectionBadges) {
         const d = Math.hypot(wx - b.wx, wy - b.wy);
         if (d < bestDist) {
@@ -208,16 +294,39 @@ export class BoardViewport {
     if (this.state.phase === PHASES.PLACE_TILE) {
       if (this.abbeyMode) {
         const match = this.abbeyPlacements.find((p) => p.x === tx && p.y === ty);
-        if (match && this.callbacks.onPlaceAbbey) {
-          this.callbacks.onPlaceAbbey(tx, ty);
+        if (!match) return;
+        if (isTouch) {
+          if (this.selectedGhost && this.selectedGhost.x === tx && this.selectedGhost.y === ty) {
+            this.confirmSelectedGhost();
+          } else {
+            this.selectedGhost = { x: tx, y: ty };
+            this.callbacks.onSelectGhost?.(this.selectedGhost);
+          }
+        } else {
+          this.callbacks.onPlaceAbbey?.(tx, ty);
         }
         return;
       }
-      const match = this.legalPlacements.find(
+
+      const anyRotMatch = this.legalPlacements.find((p) => p.x === tx && p.y === ty);
+      const exactMatch = this.legalPlacements.find(
         (p) => p.x === tx && p.y === ty && p.rot === this.activeRot
       );
-      if (match && this.callbacks.onPlaceTile) {
-        this.callbacks.onPlaceTile(tx, ty, this.activeRot);
+
+      if (isTouch) {
+        if (!anyRotMatch) return;
+        if (this.selectedGhost && this.selectedGhost.x === tx && this.selectedGhost.y === ty && exactMatch) {
+          this.confirmSelectedGhost();
+        } else {
+          // If current rotation isn't legal at (tx,ty), auto-snap to first legal rotation there
+          if (!exactMatch && this.callbacks.onSnapRotation) {
+            this.callbacks.onSnapRotation(anyRotMatch.rot);
+          }
+          this.selectedGhost = { x: tx, y: ty };
+          this.callbacks.onSelectGhost?.(this.selectedGhost);
+        }
+      } else if (exactMatch) {
+        this.callbacks.onPlaceTile?.(tx, ty, this.activeRot);
       }
     }
   }
@@ -228,7 +337,6 @@ export class BoardViewport {
     ctx.save();
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
-    // Pitch-black background (#04060a)
     ctx.fillStyle = '#04060a';
     ctx.fillRect(0, 0, this.width, this.height);
 
@@ -237,12 +345,10 @@ export class BoardViewport {
       return;
     }
 
-    // Camera transform
     ctx.translate(this.width / 2, this.height / 2);
     ctx.scale(this.zoom, this.zoom);
     ctx.translate(-this.panX, -this.panY);
 
-    // Frustum bounds in world tile coords
     const halfW = this.width / (2 * this.zoom);
     const halfH = this.height / (2 * this.zoom);
     const minTx = Math.floor((this.panX - halfW) / TILE_PX_SIZE - 1);
@@ -260,29 +366,33 @@ export class BoardViewport {
       const py = tile.y * TILE_PX_SIZE - TILE_PX_SIZE / 2;
       ctx.drawImage(bmp, px, py, TILE_PX_SIZE, TILE_PX_SIZE);
 
-      // Highlight last placed tile subtly
+      // Subtle animated accent border on lastPlaced tile (REQ-MP-007)
       if (this.state.lastPlaced && this.state.lastPlaced.x === tile.x && this.state.lastPlaced.y === tile.y) {
-        ctx.strokeStyle = 'rgba(250, 204, 21, 0.45)';
-        ctx.lineWidth = 2;
-        ctx.strokeRect(px + 1, py + 1, TILE_PX_SIZE - 2, TILE_PX_SIZE - 2);
+        const pulse = 0.45 + 0.4 * Math.sin(now * 0.005);
+        ctx.strokeStyle = `rgba(250, 204, 21, ${pulse.toFixed(2)})`;
+        ctx.lineWidth = 3;
+        ctx.strokeRect(px + 2, py + 2, TILE_PX_SIZE - 4, TILE_PX_SIZE - 4);
       }
     }
 
-    // 2. Ambient ASCII animations (river shimmer, volcano embers, portal sparks)
+    // 2. Ambient ASCII animations
     if (this.animateAmbient) {
       this._renderAmbientAnimations(ctx, now, minTx, maxTx, minTy, maxTy);
     }
 
-    // 3. Legal placement ghost boxes (cyan for regular, gold for Abbey mode)
-    if (this.state.phase === PHASES.PLACE_TILE && this.abbeyMode) {
+    // 3. Legal placement ghost boxes
+    if (!this.inputLocked && this.state.phase === PHASES.PLACE_TILE && this.abbeyMode) {
       for (const p of this.abbeyPlacements) {
         if (p.x < minTx || p.x > maxTx || p.y < minTy || p.y > maxTy) continue;
         const px = p.x * TILE_PX_SIZE - TILE_PX_SIZE / 2;
         const py = p.y * TILE_PX_SIZE - TILE_PX_SIZE / 2;
-        if (this.hoveredGhost && this.hoveredGhost.x === p.x && this.hoveredGhost.y === p.y) {
+        const isPreviewed =
+          (this.hoveredGhost && this.hoveredGhost.x === p.x && this.hoveredGhost.y === p.y) ||
+          (this.selectedGhost && this.selectedGhost.x === p.x && this.selectedGhost.y === p.y);
+        if (isPreviewed) {
           const previewBmp = getCachedTileCanvas(TILE_ABBEY, 0, this.glowMode, dpr, abbotEnabled);
           ctx.save();
-          ctx.globalAlpha = 0.78;
+          ctx.globalAlpha = 0.8;
           ctx.drawImage(previewBmp, px, py, TILE_PX_SIZE, TILE_PX_SIZE);
           ctx.restore();
           ctx.strokeStyle = '#facc15';
@@ -296,13 +406,13 @@ export class BoardViewport {
           ctx.strokeRect(px + 4, py + 4, TILE_PX_SIZE - 8, TILE_PX_SIZE - 8);
           ctx.restore();
           ctx.fillStyle = '#facc15';
-          ctx.font = 'bold 16px "SF Mono", Menlo, monospace';
+          ctx.font = `bold 16px ${FONT_FAMILY}`;
           ctx.textAlign = 'center';
           ctx.textBaseline = 'middle';
           ctx.fillText('[ABBEY]', p.x * TILE_PX_SIZE, p.y * TILE_PX_SIZE);
         }
       }
-    } else if (this.state.phase === PHASES.PLACE_TILE && this.state.activeTile && this.showLegalHints) {
+    } else if (!this.inputLocked && this.state.phase === PHASES.PLACE_TILE && this.state.activeTile && this.showLegalHints) {
       const seenCoords = new Set();
       for (const p of this.legalPlacements) {
         if (p.x < minTx || p.x > maxTx || p.y < minTy || p.y > maxTy) continue;
@@ -313,26 +423,28 @@ export class BoardViewport {
 
         const px = p.x * TILE_PX_SIZE - TILE_PX_SIZE / 2;
         const py = p.y * TILE_PX_SIZE - TILE_PX_SIZE / 2;
+        const isSelected = this.selectedGhost && this.selectedGhost.x === p.x && this.selectedGhost.y === p.y;
+        const isHovered = this.hoveredGhost && this.hoveredGhost.x === p.x && this.hoveredGhost.y === p.y;
 
-        if (this.hoveredGhost && this.hoveredGhost.x === p.x && this.hoveredGhost.y === p.y && matchesCurrentRot) {
+        if ((isHovered || isSelected) && matchesCurrentRot) {
           const previewBmp = getCachedTileCanvas(this.state.activeTile, this.activeRot, this.glowMode, dpr, abbotEnabled);
           ctx.save();
-          ctx.globalAlpha = 0.72;
+          ctx.globalAlpha = isSelected ? 0.85 : 0.72;
           ctx.drawImage(previewBmp, px, py, TILE_PX_SIZE, TILE_PX_SIZE);
           ctx.restore();
-          ctx.strokeStyle = '#38bdf8';
-          ctx.lineWidth = 3;
+          ctx.strokeStyle = isSelected ? '#4ade80' : '#38bdf8';
+          ctx.lineWidth = isSelected ? 4 : 3;
           ctx.strokeRect(px + 2, py + 2, TILE_PX_SIZE - 4, TILE_PX_SIZE - 4);
         } else {
           ctx.save();
           ctx.setLineDash([8, 6]);
-          ctx.strokeStyle = matchesCurrentRot ? 'rgba(56, 189, 248, 0.75)' : 'rgba(148, 163, 184, 0.25)';
+          ctx.strokeStyle = matchesCurrentRot ? 'rgba(56, 189, 248, 0.78)' : 'rgba(148, 163, 184, 0.25)';
           ctx.lineWidth = matchesCurrentRot ? 2 : 1;
           ctx.strokeRect(px + 4, py + 4, TILE_PX_SIZE - 8, TILE_PX_SIZE - 8);
           ctx.restore();
           if (matchesCurrentRot) {
-            ctx.fillStyle = 'rgba(56, 189, 248, 0.75)';
-            ctx.font = 'bold 14px "SF Mono", Menlo, monospace';
+            ctx.fillStyle = 'rgba(56, 189, 248, 0.8)';
+            ctx.font = `bold 16px ${FONT_FAMILY}`;
             ctx.textAlign = 'center';
             ctx.textBaseline = 'middle';
             ctx.fillText('+', p.x * TILE_PX_SIZE, p.y * TILE_PX_SIZE);
@@ -341,7 +453,7 @@ export class BoardViewport {
       }
     }
 
-    // 4. Towers (height badges & capped meeples)
+    // 4. Towers
     for (const tile of this.state.board.values()) {
       if (tile.towerHeight > 0) {
         const capColor = tile.towerCapOwnerId !== null
@@ -359,7 +471,7 @@ export class BoardViewport {
       }
     }
 
-    // 5. Barns (at 4-tile corner intersections)
+    // 5. Barns
     for (const barn of this.state.barns) {
       const p = this.state.players[barn.ownerId];
       const wx = (barn.cx + 0.5) * TILE_PX_SIZE;
@@ -367,7 +479,7 @@ export class BoardViewport {
       drawAsciiSprite(ctx, FIGURE_SPRITES.BARN, wx, wy, p?.color || '#fff', this.glowMode);
     }
 
-    // 6. Placed Figures (3x3 / 5x3 ASCII sprites)
+    // 6. Placed Figures
     for (const fig of this.state.figures) {
       if (fig.isTowerCap) continue;
       const tile = getTile(this.state.board, fig.x, fig.y);
@@ -396,22 +508,24 @@ export class BoardViewport {
       drawAsciiSprite(ctx, FIGURE_SPRITES.FAIRY, fx, fy, '#6ee7b7', true);
     }
 
-    // 8. Interactive Selection Badges ([1], [2], ...)
-    for (const b of this.selectionBadges) {
-      ctx.save();
-      ctx.fillStyle = '#04060a';
-      ctx.strokeStyle = b.color || '#facc15';
-      ctx.lineWidth = 2;
-      const label = `[${b.badge}]`;
-      ctx.font = 'bold 14px "SF Mono", Menlo, monospace';
-      const tw = ctx.measureText(label).width + 12;
-      ctx.fillRect(b.wx - tw / 2, b.wy - 13, tw, 26);
-      ctx.strokeRect(b.wx - tw / 2, b.wy - 13, tw, 26);
-      ctx.fillStyle = b.color || '#facc15';
-      ctx.textAlign = 'center';
-      ctx.textBaseline = 'middle';
-      ctx.fillText(label, b.wx, b.wy);
-      ctx.restore();
+    // 8. Interactive Selection Badges
+    if (!this.inputLocked) {
+      for (const b of this.selectionBadges) {
+        ctx.save();
+        ctx.fillStyle = '#04060a';
+        ctx.strokeStyle = b.color || '#facc15';
+        ctx.lineWidth = 2;
+        const label = `[${b.badge}]`;
+        ctx.font = `bold 14px ${FONT_FAMILY}`;
+        const tw = Math.max(36, ctx.measureText(label).width + 14);
+        ctx.fillRect(b.wx - tw / 2, b.wy - 15, tw, 30);
+        ctx.strokeRect(b.wx - tw / 2, b.wy - 15, tw, 30);
+        ctx.fillStyle = b.color || '#facc15';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(label, b.wx, b.wy);
+        ctx.restore();
+      }
     }
 
     ctx.restore();
@@ -420,7 +534,7 @@ export class BoardViewport {
   _renderAmbientAnimations(ctx, now, minTx, maxTx, minTy, maxTy) {
     const t = (now - this._startTime) * 0.001;
     ctx.save();
-    ctx.font = 'bold 12px "SF Mono", Menlo, monospace';
+    ctx.font = `bold 12px ${FONT_FAMILY}`;
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
 
@@ -432,7 +546,7 @@ export class BoardViewport {
       if (tile.def.hasVolcano) {
         const pulse = Math.sin(t * 4 + tile.x) * 0.5 + 0.5;
         ctx.fillStyle = `rgba(253, 224, 71, ${0.4 + pulse * 0.5})`;
-        ctx.fillText('*', cx - 12 + Math.sin(t * 3) * 6, cy - 28 - (t * 14) % 16);
+        ctx.fillText('*', cx - 12 + Math.sin(t * 3) * 6, cy - 28 - ((t * 14) % 16));
         ctx.fillStyle = `rgba(239, 68, 68, ${0.4 + (1 - pulse) * 0.5})`;
         ctx.fillText('^', cx + 10, cy - 24 - ((t * 18 + 7) % 16));
       } else if (tile.def.hasPortal) {

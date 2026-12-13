@@ -1,10 +1,11 @@
-import { rotateAnchor } from '../data/tile-helpers.js';
 import { EXPANSION_META, getTotalTileCount, TILE_ABBEY } from '../data/catalog.js';
+import { rotateAnchor } from '../data/tile-helpers.js';
 import { getLegalPlacements, getTile } from '../engine/board.js';
 import { stepBot } from '../engine/bot.js';
 import {
   autoAdvanceIfNoActions,
   buildTowerFloor,
+  capTower,
   captureTowerTarget,
   createGameState,
   deserializeState,
@@ -30,12 +31,19 @@ import {
   serializeState,
   skipFigureAction,
 } from '../engine/rules.js';
+import {
+  executeValidatedAction,
+  getActiveSeatIndex,
+  MultiplayerClient,
+  playTurnChime,
+} from '../net/multiplayer.js';
 import { exportStateJSON, hasAutosave, importStateJSON, loadAutosave, saveAutosave } from '../storage/persistence.js';
 import { getCachedTileCanvas, TILE_PX_SIZE } from './ascii-shader.js';
 import { BoardViewport } from './viewport.js';
 
 export class GameUI {
   constructor() {
+    this.mode = 'local'; // 'local' | 'host' | 'join'
     this.setupPlayers = [
       { name: 'Player 1', isBot: false, colorIndex: 0 },
       { name: 'Bot 2', isBot: true, colorIndex: 1 },
@@ -59,22 +67,280 @@ export class GameUI {
     this.slotActions = [];
     this.botTimer = null;
     this.autoSkipTimer = null;
+    this.muted = false;
+    this.lastActiveSeat = -1;
+    this.activeDrawerTab = null;
 
     this.viewport = new BoardViewport(document.getElementById('board-canvas'), {
       onPlaceTile: (x, y, rot) => this.handlePlaceTile(x, y, rot),
       onPlaceAbbey: (x, y) => this.handlePlaceAbbey(x, y),
       onSelectBadge: (badge) => this.handleSelectBadge(badge),
       onHoverTile: (tile, tx, ty) => this.updateHoverBar(tile, tx, ty),
+      onSelectGhost: () => this._renderMobileDock(),
+      onSnapRotation: (rot) => {
+        this.activeRot = rot;
+        this.refreshUI();
+      },
+    });
+
+    this.mp = new MultiplayerClient({
+      onLobbyUpdate: (lobby) => this._handleLobbyUpdate(lobby),
+      onConnectionChange: (ok) => this._updateConnectionBadge(ok),
+      onHostReceiveAction: async (item) => {
+        if (!this.state) return;
+        const ok = executeValidatedAction(this.state, item.seatIndex, item.action);
+        if (ok) {
+          await this.mp.pushState(this.state, item.seq);
+          saveAutosave(this.state);
+          this.refreshUI();
+        }
+      },
+      onRemoteState: (rawState, status) => {
+        if (status !== 'PLAYING' || !rawState) return;
+        const liveState = deserializeState(rawState);
+        if (document.getElementById('game-screen').style.display === 'none') {
+          this.startMatch(liveState, true);
+        } else {
+          this.state = liveState;
+          this.refreshUI();
+        }
+      },
     });
 
     this._initSetupScreen();
     this._initGameControls();
+    this._initBootstrapRouting();
+  }
+
+  async _initBootstrapRouting() {
+    await this.mp.fetchServerInfo();
+    const params = new URLSearchParams(window.location.search);
+    const roomParam = params.get('room');
+    const savedSession = this.mp.loadSession();
+
+    if (roomParam) {
+      const code = roomParam.trim().toUpperCase();
+      document.getElementById('input-join-code').value = code;
+      this._setSetupMode('join');
+      // Auto-reconnect if session matches this room
+      if (savedSession && savedSession.roomCode === code && savedSession.clientToken) {
+        try {
+          await this.mp.joinRoom(code, savedSession.name || 'Player', savedSession.clientToken);
+          this._enterLobbyView();
+        } catch {
+          // Wait for manual join
+        }
+      } else {
+        // Auto-join immediately as Guest
+        try {
+          const guestName = document.getElementById('input-join-name').value.trim() || 'Guest';
+          await this.mp.joinRoom(code, guestName);
+          this._enterLobbyView();
+        } catch (err) {
+          document.getElementById('join-error').textContent = err.message;
+        }
+      }
+      return;
+    }
+
+    if (savedSession && savedSession.roomCode && savedSession.clientToken) {
+      try {
+        await this.mp.joinRoom(savedSession.roomCode, savedSession.name || 'Player', savedSession.clientToken);
+        this._enterLobbyView();
+      } catch {
+        this.mp.clearSession();
+      }
+    }
+  }
+
+  _setSetupMode(mode) {
+    this.mode = mode;
+    document.getElementById('mode-local').classList.toggle('active', mode === 'local');
+    document.getElementById('mode-host').classList.toggle('active', mode === 'host');
+    document.getElementById('mode-join').classList.toggle('active', mode === 'join');
+
+    document.getElementById('join-panel').style.display = mode === 'join' ? 'block' : 'none';
+    document.getElementById('lobby-panel').style.display = 'none';
+    document.getElementById('setup-grid').style.display = mode === 'join' ? 'none' : 'grid';
+    document.getElementById('local-players-panel').style.display = mode === 'local' ? 'block' : 'none';
+    document.getElementById('btn-start-game').style.display = mode === 'local' ? 'inline-block' : 'none';
+    document.getElementById('btn-leave-lobby').style.display = 'none';
+
+    if (mode === 'host') {
+      this._hostNewRoom();
+    }
+  }
+
+  async _hostNewRoom() {
+    if (!this.mp.serverInfo) {
+      await this.mp.fetchServerInfo();
+    }
+    if (!this.mp.serverInfo) {
+      alert('Multiplayer requires running server.py (not available on file:// or static-only server).');
+      this._setSetupMode('local');
+      return;
+    }
+    try {
+      const hostName = this.setupPlayers[0]?.name || 'Host';
+      await this.mp.createRoom(hostName);
+      this._enterLobbyView();
+    } catch (err) {
+      alert(`Failed to create room: ${err.message}`);
+      this._setSetupMode('local');
+    }
+  }
+
+  _enterLobbyView() {
+    document.getElementById('join-panel').style.display = 'none';
+    document.getElementById('lobby-panel').style.display = 'block';
+    document.getElementById('setup-grid').style.display = 'grid';
+    document.getElementById('local-players-panel').style.display = 'block';
+    document.getElementById('btn-leave-lobby').style.display = 'inline-block';
+
+    const isHost = this.mp.role === 'host';
+    document.getElementById('local-players-panel').querySelector('.panel-title').textContent = 'MATCH OPTIONS';
+    document.getElementById('player-list').style.display = 'none';
+    document.getElementById('btn-add-player').parentElement.style.display = 'none';
+    document.getElementById('lobby-host-seat-controls').style.display = isHost ? 'flex' : 'none';
+    document.getElementById('btn-start-game').style.display = isHost ? 'inline-block' : 'none';
+    document.getElementById('expansions-panel').style.opacity = isHost ? '1' : '0.75';
+
+    this._renderLobby(this.mp.lobby);
+  }
+
+  _leaveLobby() {
+    this.mp.stopPolling();
+    this.mp.clearSession();
+    this.mp.roomCode = null;
+    this.mp.role = null;
+    document.getElementById('player-list').style.display = 'flex';
+    document.getElementById('btn-add-player').parentElement.style.display = 'flex';
+    document.getElementById('local-players-panel').querySelector('.panel-title').textContent = 'PLAYERS (2–6)';
+    this._setSetupMode('local');
+  }
+
+  _handleLobbyUpdate(lobby) {
+    if (!lobby) return;
+    if (document.getElementById('setup-screen').style.display !== 'none' && this.mp.roomCode) {
+      this._renderLobby(lobby);
+      if (this.mp.role !== 'host' && lobby.config) {
+        this.setupExpansions = { ...lobby.config.expansions };
+        this._renderSetupExpansions(true);
+        this._updateTileCounter();
+      }
+    }
+  }
+
+  _renderLobby(lobby) {
+    if (!lobby) return;
+    document.getElementById('lobby-room-badge').textContent = `ROOM: ${lobby.roomCode}`;
+    const inviteUrl = this.mp.getInviteUrl(false);
+    document.getElementById('lobby-invite-url').textContent = `Invite Link: ${inviteUrl}`;
+
+    const lanBtn = document.getElementById('btn-copy-lan');
+    if (this.mp.serverInfo?.lanUrl && !inviteUrl.includes(this.mp.serverInfo.lanUrl)) {
+      lanBtn.style.display = 'inline-block';
+    } else {
+      lanBtn.style.display = 'none';
+    }
+
+    const seatsEl = document.getElementById('lobby-seats');
+    seatsEl.innerHTML = '';
+    const isHost = this.mp.role === 'host';
+
+    for (const s of lobby.seats) {
+      const pal = PLAYER_PALETTE[s.colorIndex % PLAYER_PALETTE.length];
+      const row = document.createElement('div');
+      row.className = 'lobby-seat-row';
+
+      const dot = document.createElement('span');
+      dot.className = `presence-dot ${s.connected ? 'online' : 'offline'}`;
+
+      const colorBox = document.createElement('span');
+      colorBox.className = 'color-dot';
+      colorBox.style.backgroundColor = pal.color;
+
+      const isMine = s.seatIndex === this.mp.seatIndex;
+      if (isMine || isHost) {
+        const nameInput = document.createElement('input');
+        nameInput.type = 'text';
+        nameInput.value = s.name;
+        nameInput.style.flex = '1';
+        nameInput.addEventListener('change', () => {
+          if (isHost) {
+            this.mp.updateLobby({ seatUpdate: { seatIndex: s.seatIndex, name: nameInput.value } });
+          } else if (isMine) {
+            this.mp.updateLobby({ name: nameInput.value });
+          }
+        });
+        row.append(dot, colorBox, nameInput);
+      } else {
+        const label = document.createElement('span');
+        label.style.flex = '1';
+        label.textContent = s.claimed || s.isBot ? s.name : '(Open Human Seat)';
+        row.append(dot, colorBox, label);
+      }
+
+      if (isHost && s.seatIndex > 0) {
+        const botBtn = document.createElement('button');
+        botBtn.className = 'btn btn-sm';
+        botBtn.textContent = s.isBot ? 'AI Bot' : 'Human Seat';
+        botBtn.addEventListener('click', () => {
+          this.mp.updateLobby({ seatUpdate: { seatIndex: s.seatIndex, isBot: !s.isBot } });
+        });
+        row.appendChild(botBtn);
+      } else {
+        const roleTag = document.createElement('span');
+        roleTag.style.color = '#94a3b8';
+        roleTag.style.fontSize = '11px';
+        roleTag.textContent = s.seatIndex === 0 ? 'HOST' : s.isBot ? 'AI BOT' : s.claimed ? 'JOINED' : 'OPEN';
+        row.appendChild(roleTag);
+      }
+
+      seatsEl.appendChild(row);
+    }
   }
 
   _initSetupScreen() {
     this._renderSetupPlayers();
     this._renderSetupExpansions();
     this._updateTileCounter();
+
+    document.getElementById('mode-local').addEventListener('click', () => this._setSetupMode('local'));
+    document.getElementById('mode-host').addEventListener('click', () => this._setSetupMode('host'));
+    document.getElementById('mode-join').addEventListener('click', () => this._setSetupMode('join'));
+    document.getElementById('btn-leave-lobby').addEventListener('click', () => this._leaveLobby());
+
+    document.getElementById('btn-join-room').addEventListener('click', async () => {
+      const code = document.getElementById('input-join-code').value.trim().toUpperCase();
+      const name = document.getElementById('input-join-name').value.trim() || 'Guest';
+      const errEl = document.getElementById('join-error');
+      errEl.textContent = '';
+      try {
+        await this.mp.joinRoom(code, name);
+        this._enterLobbyView();
+      } catch (err) {
+        errEl.textContent = err.message;
+      }
+    });
+
+    document.getElementById('btn-copy-invite').addEventListener('click', () => {
+      this._shareOrCopyUrl(this.mp.getInviteUrl(false), 'btn-copy-invite');
+    });
+    document.getElementById('btn-copy-lan').addEventListener('click', () => {
+      this._shareOrCopyUrl(this.mp.getInviteUrl(true), 'btn-copy-lan');
+    });
+
+    document.getElementById('btn-lobby-add-seat').addEventListener('click', () => {
+      if (this.mp.lobby) {
+        this.mp.updateLobby({ seatCount: Math.min(6, this.mp.lobby.seats.length + 1) });
+      }
+    });
+    document.getElementById('btn-lobby-rem-seat').addEventListener('click', () => {
+      if (this.mp.lobby) {
+        this.mp.updateLobby({ seatCount: Math.max(2, this.mp.lobby.seats.length - 1) });
+      }
+    });
 
     document.getElementById('btn-add-player').addEventListener('click', () => {
       if (this.setupPlayers.length >= 6) return;
@@ -89,18 +355,36 @@ export class GameUI {
       this._renderSetupPlayers();
     });
 
-    document.getElementById('btn-start-game').addEventListener('click', () => {
+    document.getElementById('btn-start-game').addEventListener('click', async () => {
       const seedInput = document.getElementById('input-seed').value.trim();
-      const config = {
-        seed: seedInput || String(Math.floor(Math.random() * 999999)),
-        players: this.setupPlayers.map((p) => ({ ...p })),
-        expansions: { ...this.setupExpansions },
-        options: {
-          showLegalHints: document.getElementById('opt-hints').checked,
-          enableFarmers: document.getElementById('opt-farmers').checked,
-        },
+      const options = {
+        showLegalHints: document.getElementById('opt-hints').checked,
+        enableFarmers: document.getElementById('opt-farmers').checked,
       };
-      this.startMatch(createGameState(config));
+
+      if (this.mp.roomCode && this.mp.role === 'host') {
+        const seats = this.mp.lobby.seats.map((s) => ({
+          name: s.name,
+          isBot: s.isBot,
+          colorIndex: s.colorIndex,
+        }));
+        const gameState = createGameState({
+          seed: seedInput || String(Math.floor(Math.random() * 999999)),
+          players: seats,
+          expansions: { ...this.setupExpansions },
+          options,
+        });
+        await this.mp.startMatch(gameState);
+        this.startMatch(gameState, true);
+      } else {
+        const config = {
+          seed: seedInput || String(Math.floor(Math.random() * 999999)),
+          players: this.setupPlayers.map((p) => ({ ...p })),
+          expansions: { ...this.setupExpansions },
+          options,
+        };
+        this.startMatch(createGameState(config), false);
+      }
     });
 
     const resumeBtn = document.getElementById('btn-resume-save');
@@ -108,7 +392,7 @@ export class GameUI {
       resumeBtn.style.display = 'inline-block';
       resumeBtn.addEventListener('click', () => {
         const saved = loadAutosave();
-        if (saved) this.startMatch(saved);
+        if (saved) this.startMatch(saved, false);
       });
     }
 
@@ -118,17 +402,51 @@ export class GameUI {
       try {
         const text = await file.text();
         const loaded = importStateJSON(text);
-        this.startMatch(loaded);
+        this.startMatch(loaded, false);
       } catch (err) {
         alert(`Failed to import save: ${err.message}`);
       }
     });
   }
 
+  async _shareOrCopyUrl(url, btnId) {
+    if (!url) return;
+    const btn = document.getElementById(btnId);
+    try {
+      if (navigator.share && window.innerWidth <= 900) {
+        await navigator.share({ title: 'Carcassonne ASCII Room', url });
+        return;
+      }
+      await navigator.clipboard.writeText(url);
+      if (btn) {
+        const orig = btn.textContent;
+        btn.textContent = 'Copied!';
+        setTimeout(() => { btn.textContent = orig; }, 1500);
+      }
+    } catch {
+      window.prompt('Copy invite link:', url);
+    }
+  }
+
+  _syncHostConfigToServer() {
+    if (this.mp.roomCode && this.mp.role === 'host') {
+      this.mp.updateLobby({
+        config: {
+          seed: document.getElementById('input-seed').value.trim(),
+          expansions: { ...this.setupExpansions },
+          options: {
+            showLegalHints: document.getElementById('opt-hints').checked,
+            enableFarmers: document.getElementById('opt-farmers').checked,
+          },
+        },
+      });
+    }
+  }
+
   _renderSetupPlayers() {
     const list = document.getElementById('player-list');
     list.innerHTML = '';
-    this.setupPlayers.forEach((p, idx) => {
+    this.setupPlayers.forEach((p) => {
       const pal = PLAYER_PALETTE[p.colorIndex % PLAYER_PALETTE.length];
       const row = document.createElement('div');
       row.className = 'player-row';
@@ -155,7 +473,7 @@ export class GameUI {
     });
   }
 
-  _renderSetupExpansions() {
+  _renderSetupExpansions(readOnly = false) {
     const list = document.getElementById('expansion-list');
     list.innerHTML = '';
     for (const meta of EXPANSION_META) {
@@ -167,9 +485,11 @@ export class GameUI {
       const cb = document.createElement('input');
       cb.type = 'checkbox';
       cb.checked = this.setupExpansions[meta.key];
+      cb.disabled = readOnly;
       cb.addEventListener('change', () => {
         this.setupExpansions[meta.key] = cb.checked;
         this._updateTileCounter();
+        this._syncHostConfigToServer();
       });
       const title = document.createElement('span');
       title.textContent = meta.key === 'abbot'
@@ -200,21 +520,26 @@ export class GameUI {
     document.getElementById('btn-zoom-in').addEventListener('click', () => this.viewport.setZoom(this.viewport.zoom * 1.18));
     document.getElementById('btn-zoom-out').addEventListener('click', () => this.viewport.setZoom(this.viewport.zoom * 0.85));
     document.getElementById('btn-recenter').addEventListener('click', () => this.viewport.centerOn(0, 0));
+    document.getElementById('btn-mob-recenter').addEventListener('click', () => this.viewport.centerOn(0, 0));
 
     const glowBtn = document.getElementById('btn-toggle-glow');
-    glowBtn.addEventListener('click', () => {
-      this.viewport.glowMode = !this.viewport.glowMode;
-      glowBtn.classList.toggle('active', this.viewport.glowMode);
-      glowBtn.textContent = `CRT Glow: ${this.viewport.glowMode ? 'ON' : 'OFF'}`;
-      document.body.classList.toggle('crt-scanlines', this.viewport.glowMode);
-      this._renderActivePreview();
-    });
+    glowBtn.classList.toggle('active', this.viewport.glowMode);
+    glowBtn.textContent = `CRT Glow: ${this.viewport.glowMode ? 'ON' : 'OFF'}`;
+    document.body.classList.toggle('crt-scanlines', this.viewport.glowMode);
+
+    glowBtn.addEventListener('click', () => this.toggleGlow());
 
     const animBtn = document.getElementById('btn-toggle-anim');
     animBtn.addEventListener('click', () => {
       this.viewport.animateAmbient = !this.viewport.animateAmbient;
       animBtn.classList.toggle('active', this.viewport.animateAmbient);
       animBtn.textContent = `Anim: ${this.viewport.animateAmbient ? 'ON' : 'OFF'}`;
+    });
+
+    const muteBtn = document.getElementById('btn-toggle-mute');
+    muteBtn.addEventListener('click', () => {
+      this.muted = !this.muted;
+      muteBtn.textContent = `Sound: ${this.muted ? 'OFF' : 'ON'}`;
     });
 
     const helpModal = document.getElementById('help-modal');
@@ -229,12 +554,13 @@ export class GameUI {
     document.getElementById('btn-export').addEventListener('click', () => {
       if (this.state) exportStateJSON(this.state);
     });
-    document.getElementById('btn-new-setup').addEventListener('click', () => {
-      if (this.botTimer) clearTimeout(this.botTimer);
-      this.viewport.stopLoop();
-      document.getElementById('game-screen').style.display = 'none';
-      document.getElementById('setup-screen').style.display = 'flex';
-    });
+    document.getElementById('btn-new-setup').addEventListener('click', () => this.exitToMenu());
+
+    // Mobile drawer tabs
+    document.getElementById('btn-mob-scores').addEventListener('click', () => this.openMobileDrawer('scores'));
+    document.getElementById('btn-mob-log').addEventListener('click', () => this.openMobileDrawer('log'));
+    document.getElementById('btn-mob-menu').addEventListener('click', () => this.openMobileDrawer('menu'));
+    document.getElementById('btn-close-drawer').addEventListener('click', () => this.closeMobileDrawer());
 
     window.addEventListener('keydown', (e) => {
       if (!this.state || document.getElementById('game-screen').style.display === 'none') return;
@@ -273,12 +599,37 @@ export class GameUI {
     });
   }
 
-  startMatch(state) {
+  toggleGlow() {
+    this.viewport.glowMode = !this.viewport.glowMode;
+    const glowBtn = document.getElementById('btn-toggle-glow');
+    glowBtn.classList.toggle('active', this.viewport.glowMode);
+    glowBtn.textContent = `CRT Glow: ${this.viewport.glowMode ? 'ON' : 'OFF'}`;
+    document.body.classList.toggle('crt-scanlines', this.viewport.glowMode);
+    this._renderActivePreview();
+  }
+
+  exitToMenu() {
+    if (this.botTimer) clearTimeout(this.botTimer);
+    if (this.autoSkipTimer) clearTimeout(this.autoSkipTimer);
+    this.mp.stopPolling();
+    this.mp.clearSession();
+    this.viewport.stopLoop();
+    this.closeMobileDrawer();
+    document.getElementById('game-screen').style.display = 'none';
+    document.getElementById('setup-screen').style.display = 'flex';
+  }
+
+  startMatch(state, isMultiplayer = false) {
     this.state = state;
+    this.isMultiplayer = isMultiplayer;
     this.activeRot = 0;
-    this.turnSnapshot = serializeState(state);
+    this.abbeyMode = false;
+    this.lastActiveSeat = -1;
+    this.turnSnapshot = isMultiplayer ? null : serializeState(state);
     this.viewport.showLegalHints = state.options.showLegalHints;
 
+    document.getElementById('btn-undo').style.display = isMultiplayer ? 'none' : 'inline-block';
+    document.getElementById('mp-status-pill').style.display = isMultiplayer ? 'block' : 'none';
     document.getElementById('setup-screen').style.display = 'none';
     document.getElementById('game-screen').style.display = 'flex';
     this.viewport.resize();
@@ -286,60 +637,82 @@ export class GameUI {
     this.viewport.startLoop();
 
     this.refreshUI();
-    this._scheduleBotIfNeeded();
+    if (!isMultiplayer) {
+      this._scheduleAutoSkipOrBot();
+    }
+  }
+
+  isLocalPlayersTurn() {
+    if (!this.state || this.state.phase === PHASES.GAME_OVER) return false;
+    const activeSeat = getActiveSeatIndex(this.state);
+    if (this.isMultiplayer) {
+      return activeSeat === this.mp.seatIndex;
+    }
+    return !this.state.players[activeSeat]?.isBot;
+  }
+
+  _dispatchAction(type, payload, localFn) {
+    if (!this.isLocalPlayersTurn()) return;
+    if (this.isMultiplayer) {
+      if (this.mp.role === 'host') {
+        if (executeValidatedAction(this.state, 0, { type, payload })) {
+          this.activeRot = 0;
+          this.abbeyMode = false;
+          saveAutosave(this.state);
+          this.mp.pushState(this.state, this.mp.lastSeq);
+          this.refreshUI();
+        }
+      } else {
+        this.mp.submitAction(type, payload);
+        this.activeRot = 0;
+        this.abbeyMode = false;
+      }
+      return;
+    }
+
+    if (localFn()) {
+      this.activeRot = 0;
+      this.abbeyMode = false;
+      this.afterHumanAction();
+    }
   }
 
   rotate(delta) {
-    if (!this.state || this.state.phase !== PHASES.PLACE_TILE) return;
+    if (!this.state || this.state.phase !== PHASES.PLACE_TILE || !this.isLocalPlayersTurn()) return;
     this.activeRot = (this.activeRot + delta + 4) % 4;
     this.refreshUI();
   }
 
   handlePlaceTile(x, y, rot) {
-    if (!this.state || this.state.players[this.state.currentPlayerIndex].isBot) return;
-    if (placeTile(this.state, x, y, rot)) {
-      this.activeRot = 0;
-      this.abbeyMode = false;
-      this.afterHumanAction();
-    }
+    this._dispatchAction('PLACE_TILE', { x, y, rot }, () => placeTile(this.state, x, y, rot));
   }
 
   handlePlaceAbbey(x, y) {
-    if (!this.state || this.state.players[this.state.currentPlayerIndex].isBot) return;
-    if (placeAbbey(this.state, x, y)) {
-      this.activeRot = 0;
-      this.abbeyMode = false;
-      this.afterHumanAction();
-    }
+    this._dispatchAction('PLACE_ABBEY', { x, y }, () => placeAbbey(this.state, x, y));
   }
 
   handleSelectBadge(badge) {
-    if (badge && badge.run) {
-      badge.run();
-    }
+    if (badge && badge.run) badge.run();
   }
 
   _handleSkipKey() {
-    if (!this.state || this.state.players[this.state.currentPlayerIndex].isBot) return;
+    if (!this.isLocalPlayersTurn()) return;
     if (this.state.phase === PHASES.PLACE_FIGURE_OR_ACTION) {
-      skipFigureAction(this.state);
-      this.afterHumanAction();
+      this._dispatchAction('SKIP_FIGURE', {}, () => skipFigureAction(this.state));
     } else if (this.state.phase === PHASES.TOWER_CAPTURE) {
-      captureTowerTarget(this.state, null);
-      this.afterHumanAction();
+      this._dispatchAction('TOWER_CAPTURE', { figureId: null }, () => captureTowerTarget(this.state, null));
     } else if (this.state.phase === PHASES.ARROW_BONUS) {
-      resolveArrowBonus(this.state, { skip: true });
-      this.afterHumanAction();
+      this._dispatchAction('ARROW_BONUS', { skip: true }, () => resolveArrowBonus(this.state, { skip: true }));
     } else if (this.state.phase === PHASES.WAGON_MOVE) {
-      moveWagon(this.state, { skip: true });
-      this.afterHumanAction();
+      this._dispatchAction('WAGON_MOVE', { skip: true }, () => moveWagon(this.state, { skip: true }));
     }
   }
 
   undoTurn() {
-    if (!this.turnSnapshot || !this.state) return;
+    if (this.isMultiplayer || !this.turnSnapshot || !this.state) return;
     this.state = deserializeState(this.turnSnapshot);
     this.activeRot = 0;
+    this.abbeyMode = false;
     this.refreshUI();
   }
 
@@ -357,7 +730,7 @@ export class GameUI {
   }
 
   _scheduleAutoSkipOrBot() {
-    if (!this.state || this.state.phase === PHASES.GAME_OVER) return;
+    if (this.isMultiplayer || !this.state || this.state.phase === PHASES.GAME_OVER) return;
     const activePlayer = this.state.players[this.state.currentPlayerIndex];
     if (
       !activePlayer?.isBot &&
@@ -382,15 +755,13 @@ export class GameUI {
   }
 
   _scheduleBotIfNeeded() {
+    if (this.isMultiplayer) return;
     if (this.botTimer) clearTimeout(this.botTimer);
     if (!this.state || this.state.phase === PHASES.GAME_OVER) return;
 
-    const isBotTurn =
-      (this.state.phase === PHASES.DRAGON_MOVEMENT && this.state.players[this.state.dragonMoverIndex]?.isBot) ||
-      (this.state.phase === PHASES.WAGON_MOVE && this.state.players[this.state.pendingWagons[0]?.ownerId]?.isBot) ||
-      (this.state.phase !== PHASES.DRAGON_MOVEMENT && this.state.phase !== PHASES.WAGON_MOVE && this.state.players[this.state.currentPlayerIndex]?.isBot);
-
-    if (!isBotTurn) {
+    const activeIdx = getActiveSeatIndex(this.state);
+    const activePlayer = this.state.players[activeIdx];
+    if (!activePlayer?.isBot) {
       if (this.state.phase === PHASES.PLACE_TILE) {
         this.turnSnapshot = serializeState(this.state);
         saveAutosave(this.state);
@@ -400,46 +771,82 @@ export class GameUI {
 
     this.botTimer = setTimeout(() => {
       if (!this.state) return;
-      const acted = stepBot(this.state);
-      if (acted) {
+      if (stepBot(this.state)) {
         this.refreshUI();
-        this._scheduleBotIfNeeded();
+        this._scheduleAutoSkipOrBot();
       }
     }, 140);
+  }
+
+  _updateConnectionBadge(ok) {
+    const pill = document.getElementById('mp-status-pill');
+    if (!pill) return;
+    pill.textContent = ok ? 'Connected' : 'Reconnecting...';
+    pill.classList.toggle('offline', !ok);
   }
 
   refreshUI() {
     const s = this.state;
     if (!s) return;
 
-    // Update phase & deck counter
-    document.getElementById('phase-badge').textContent = s.phase.replace(/_/g, ' ');
-    const remaining = s.riverDeck.length + s.mainDeck.length;
-    document.getElementById('deck-counter').textContent =
-      s.riverDeck.length > 0 ? `River: ${s.riverDeck.length} | Deck: ${s.mainDeck.length}` : `Tiles Left: ${remaining}`;
+    const activeSeat = getActiveSeatIndex(s);
+    const isMyTurn = this.isLocalPlayersTurn();
+    if (this.isMultiplayer && isMyTurn && this.lastActiveSeat !== activeSeat && !this.muted) {
+      playTurnChime();
+    }
+    this.lastActiveSeat = activeSeat;
 
-    const activeP = s.phase === PHASES.DRAGON_MOVEMENT
-      ? s.players[s.dragonMoverIndex]
-      : s.players[s.currentPlayerIndex];
+    const remRiver = s.remainingRiver !== undefined ? s.remainingRiver : s.riverDeck.length;
+    const remMain = s.remainingMain !== undefined ? s.remainingMain : s.mainDeck.length;
+    const remainingTotal = remRiver + remMain;
+
+    document.getElementById('phase-badge').textContent = s.phase.replace(/_/g, ' ');
+    document.getElementById('deck-counter').textContent =
+      remRiver > 0 ? `River: ${remRiver} | Deck: ${remMain}` : `Tiles Left: ${remainingTotal}`;
+
+    const activeP = s.players[activeSeat] || s.players[s.currentPlayerIndex];
     const banner = document.getElementById('active-player-banner');
-    banner.textContent = s.phase === PHASES.GAME_OVER
-      ? `GAME OVER — Winner: ${s.winners.map((id) => s.players[id].name).join(', ')}`
-      : `Turn ${s.turn}: ${activeP.name}${activeP.isBot ? ' (AI)' : ''}`;
+    if (s.phase === PHASES.GAME_OVER) {
+      banner.textContent = `GAME OVER — Winner: ${s.winners.map((id) => s.players[id].name).join(', ')}`;
+    } else if (this.isMultiplayer && !isMyTurn) {
+      banner.textContent = `Waiting for ${activeP.name}...`;
+    } else {
+      banner.textContent = `Turn ${s.turn}: ${activeP.name}${activeP.isBot ? ' (AI)' : this.isMultiplayer ? ' (YOUR TURN)' : ''}`;
+    }
     banner.style.borderLeftColor = activeP.color;
+
+    // Mobile topbar
+    const mobPill = document.getElementById('mob-turn-pill');
+    mobPill.textContent =
+      s.phase === PHASES.GAME_OVER
+        ? 'GAME OVER'
+        : this.isMultiplayer && !isMyTurn
+          ? `Wait: ${activeP.name}`
+          : this.isMultiplayer
+            ? 'YOUR TURN'
+            : `T${s.turn}: ${activeP.name}`;
+    mobPill.classList.toggle('your-turn', isMyTurn);
+    mobPill.style.borderLeftColor = activeP.color;
+    document.getElementById('mob-deck-count').textContent = `${remainingTotal} left`;
 
     this._renderActivePreview();
     this._renderActionPanel();
     this._renderScoreboard();
     this._renderEventLog();
+    this._renderMobileDock();
 
-    this.viewport.setState(s, this.activeRot, this.selectionBadges, this.abbeyMode);
+    if (this.activeDrawerTab) {
+      this._renderMobileDrawerContent(this.activeDrawerTab);
+    }
+
+    this.viewport.setState(s, this.activeRot, this.selectionBadges, this.abbeyMode, !isMyTurn);
   }
 
-  _renderActivePreview() {
-    const canvas = document.getElementById('preview-canvas');
+  _renderActivePreview(targetCanvasId = 'preview-canvas', size = 288) {
+    const canvas = document.getElementById(targetCanvasId);
+    if (!canvas) return;
     const ctx = canvas.getContext('2d');
-    const dpr = window.devicePixelRatio || 1;
-    const size = 288;
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
     canvas.width = size * dpr;
     canvas.height = size * dpr;
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
@@ -453,17 +860,22 @@ export class GameUI {
       ? 0
       : this.state?.activeTile ? this.activeRot : (this.state?.lastPlaced ? getTile(this.state.board, this.state.lastPlaced.x, this.state.lastPlaced.y)?.rot || 0 : 0);
 
-    document.getElementById('rot-label').textContent = `${rot * 90}°`;
-    const descEl = document.getElementById('tile-desc');
+    if (targetCanvasId === 'preview-canvas') {
+      document.getElementById('rot-label').textContent = `${rot * 90}°`;
+      const descEl = document.getElementById('tile-desc');
+      if (tileDef) {
+        const abbotEnabled = Boolean(this.state?.expansions?.abbot);
+        const desc = abbotEnabled ? tileDef.description : tileDef.description.replace(' + Garden', '');
+        descEl.textContent = `[${tileDef.id}] ${desc}`;
+      } else {
+        descEl.textContent = 'No active tile';
+      }
+    }
 
     if (tileDef) {
       const abbotEnabled = Boolean(this.state?.expansions?.abbot);
       const bmp = getCachedTileCanvas(tileDef, rot, this.viewport.glowMode, dpr, abbotEnabled);
       ctx.drawImage(bmp, 0, 0, size, size);
-      const desc = abbotEnabled ? tileDef.description : tileDef.description.replace(' + Garden', '');
-      descEl.textContent = `[${tileDef.id}] ${desc}`;
-    } else {
-      descEl.textContent = 'No active tile';
     }
   }
 
@@ -474,21 +886,27 @@ export class GameUI {
     this.slotActions = [];
 
     const s = this.state;
-    const player = s.players[s.currentPlayerIndex];
-    const isHuman = !player.isBot;
+    const activeSeat = getActiveSeatIndex(s);
+    const player = s.players[activeSeat] || s.players[s.currentPlayerIndex];
+    const isMyTurn = this.isLocalPlayersTurn();
 
-    const addAction = (label, fn, badgeInfo = null) => {
+    if (!isMyTurn && s.phase !== PHASES.GAME_OVER) {
+      const wait = document.createElement('div');
+      wait.style.color = '#94a3b8';
+      wait.style.fontSize = '11px';
+      wait.textContent = `Waiting for ${player.name} to act...`;
+      panel.appendChild(wait);
+      return;
+    }
+
+    const addAction = (label, type, payload, localFn, badgeInfo = null) => {
       const slotNum = this.slotActions.length + 1;
-      const wrapped = () => {
-        fn();
-        this.afterHumanAction();
-      };
+      const wrapped = () => this._dispatchAction(type, payload, localFn);
       this.slotActions.push(wrapped);
 
       const btn = document.createElement('button');
       btn.className = 'btn';
       btn.textContent = slotNum <= 9 ? `[${slotNum}] ${label}` : label;
-      btn.disabled = !isHuman;
       btn.addEventListener('click', wrapped);
       panel.appendChild(btn);
 
@@ -503,6 +921,8 @@ export class GameUI {
       }
     };
 
+    const remRiver = s.remainingRiver !== undefined ? s.remainingRiver : s.riverDeck.length;
+
     if (s.phase === PHASES.PLACE_TILE) {
       const info = document.createElement('div');
       info.style.color = '#94a3b8';
@@ -512,8 +932,7 @@ export class GameUI {
         : 'Click a highlighted cyan ghost box on the board to place tile (R to rotate).';
       panel.appendChild(info);
 
-      // Abbey reserve toggle button (REQ-UPD-AM-001)
-      if (s.expansions.abbeyMayor && player.abbeyTile > 0 && s.riverDeck.length === 0) {
+      if (s.expansions.abbeyMayor && player.abbeyTile > 0 && remRiver === 0) {
         const holes = getLegalPlacements(s, TILE_ABBEY);
         const btn = document.createElement('button');
         btn.id = 'btn-abbey-mode';
@@ -526,7 +945,6 @@ export class GameUI {
           btn.textContent = this.abbeyMode
             ? `[A] Cancel Abbey Mode (${holes.length} hole${holes.length > 1 ? 's' : ''})`
             : `[A] Play Abbey Tile (${holes.length} hole${holes.length > 1 ? 's' : ''})`;
-          btn.disabled = !isHuman;
           btn.addEventListener('click', () => {
             this.abbeyMode = !this.abbeyMode;
             this.refreshUI();
@@ -544,11 +962,11 @@ export class GameUI {
         const wx = (pf.x - 0.5 + ax) * TILE_PX_SIZE;
         const wy = (pf.y - 0.5 + ay) * TILE_PX_SIZE;
         const tag = pf.isPortal ? ' (Portal)' : pf.triggersArrow ? ' (Arrow!)' : '';
-        addAction(`${pf.kind} on ${pf.featureType}${tag}`, () => placeFigure(s, pf), { wx, wy });
+        addAction(`${pf.kind} on ${pf.featureType}${tag}`, 'PLACE_FIGURE', pf, () => placeFigure(s, pf), { wx, wy });
       }
 
       for (const ar of acts.abbotRecalls) {
-        addAction(`Recall Abbot at (${ar.x},${ar.y}) (+${ar.score} pts)`, () => recallAbbot(s), {
+        addAction(`Recall Abbot at (${ar.x},${ar.y}) (+${ar.score} pts)`, 'RECALL_ABBOT', {}, () => recallAbbot(s), {
           wx: ar.x * TILE_PX_SIZE,
           wy: ar.y * TILE_PX_SIZE - 26,
           color: '#facc15',
@@ -556,96 +974,254 @@ export class GameUI {
       }
 
       for (const pe of acts.princessEvict) {
-        addAction(`Princess: Evict ${s.players[pe.ownerId].name} ${pe.kind}`, () => evictWithPrincess(s, pe.figureId), {
-          wx: pe.x * TILE_PX_SIZE,
-          wy: pe.y * TILE_PX_SIZE,
-          color: '#f472b6',
-        });
+        addAction(
+          `Princess: Evict ${s.players[pe.ownerId].name} ${pe.kind}`,
+          'PRINCESS_EVICT',
+          { figureId: pe.figureId },
+          () => evictWithPrincess(s, pe.figureId),
+          { wx: pe.x * TILE_PX_SIZE, wy: pe.y * TILE_PX_SIZE, color: '#f472b6' }
+        );
       }
 
       for (const bc of acts.barnCorners) {
-        addAction(`Place Barn at corner (${bc.cx},${bc.cy})`, () => placeBarn(s, bc.cx, bc.cy), {
-          wx: (bc.cx + 0.5) * TILE_PX_SIZE,
-          wy: (bc.cy + 0.5) * TILE_PX_SIZE,
-          color: '#facc15',
-        });
+        addAction(
+          `Place Barn at corner (${bc.cx},${bc.cy})`,
+          'PLACE_BARN',
+          bc,
+          () => placeBarn(s, bc.cx, bc.cy),
+          { wx: (bc.cx + 0.5) * TILE_PX_SIZE, wy: (bc.cy + 0.5) * TILE_PX_SIZE, color: '#facc15' }
+        );
       }
 
       for (const tb of acts.towerBuilds) {
-        addAction(`Tower +1 Floor at (${tb.x},${tb.y})`, () => buildTowerFloor(s, tb.x, tb.y), {
-          wx: tb.x * TILE_PX_SIZE,
-          wy: tb.y * TILE_PX_SIZE,
-          color: '#cbd5e1',
-        });
+        addAction(
+          `Tower +1 Floor at (${tb.x},${tb.y})`,
+          'TOWER_BUILD',
+          { x: tb.x, y: tb.y },
+          () => buildTowerFloor(s, tb.x, tb.y),
+          { wx: tb.x * TILE_PX_SIZE, wy: tb.y * TILE_PX_SIZE, color: '#cbd5e1' }
+        );
       }
 
       for (const tc of acts.towerCaps) {
-        addAction(`Cap Tower at (${tc.x},${tc.y})`, () => capTower(s, tc.x, tc.y), {
-          wx: tc.x * TILE_PX_SIZE,
-          wy: tc.y * TILE_PX_SIZE - 24,
-          color: '#cbd5e1',
-        });
+        addAction(
+          `Cap Tower at (${tc.x},${tc.y})`,
+          'TOWER_CAP',
+          { x: tc.x, y: tc.y },
+          () => capTower(s, tc.x, tc.y),
+          { wx: tc.x * TILE_PX_SIZE, wy: tc.y * TILE_PX_SIZE - 24, color: '#cbd5e1' }
+        );
       }
 
       for (const fm of acts.fairyMoves) {
-        addAction(`Move Fairy to ${fm.kind} (${fm.x},${fm.y})`, () => moveFairy(s, fm.figureId), {
-          wx: fm.x * TILE_PX_SIZE - 24,
-          wy: fm.y * TILE_PX_SIZE - 24,
-          color: '#6ee7b7',
-        });
+        addAction(
+          `Move Fairy to ${fm.kind} (${fm.x},${fm.y})`,
+          'FAIRY_MOVE',
+          { figureId: fm.figureId },
+          () => moveFairy(s, fm.figureId),
+          { wx: fm.x * TILE_PX_SIZE - 24, wy: fm.y * TILE_PX_SIZE - 24, color: '#6ee7b7' }
+        );
       }
 
-      addAction('Skip Figure / Action [Space]', () => skipFigureAction(s));
+      addAction('Skip Figure / Action [Space]', 'SKIP_FIGURE', {}, () => skipFigureAction(s));
     } else if (s.phase === PHASES.TOWER_CAPTURE && s.pendingTowerPos) {
       const tile = getTile(s.board, s.pendingTowerPos.x, s.pendingTowerPos.y);
       const targets = getTowerCaptureTargets(s, s.pendingTowerPos.x, s.pendingTowerPos.y, tile.towerHeight);
       for (const t of targets) {
-        addAction(`Capture ${s.players[t.ownerId].name}'s ${t.kind} (${t.x},${t.y})`, () => captureTowerTarget(s, t.id), {
-          wx: t.x * TILE_PX_SIZE,
-          wy: t.y * TILE_PX_SIZE,
-          color: '#ef4444',
-        });
+        addAction(
+          `Capture ${s.players[t.ownerId].name}'s ${t.kind} (${t.x},${t.y})`,
+          'TOWER_CAPTURE',
+          { figureId: t.id },
+          () => captureTowerTarget(s, t.id),
+          { wx: t.x * TILE_PX_SIZE, wy: t.y * TILE_PX_SIZE, color: '#ef4444' }
+        );
       }
-      addAction('Skip Capture [Space]', () => captureTowerTarget(s, null));
+      addAction('Skip Capture [Space]', 'TOWER_CAPTURE', { figureId: null }, () => captureTowerTarget(s, null));
     } else if (s.phase === PHASES.DRAGON_MOVEMENT) {
       const moves = getDragonMoves(s);
       for (const m of moves) {
-        addAction(`Move Dragon to (${m.x},${m.y}) [${s.dragonStepsLeft} left]`, () => moveDragonStep(s, m.x, m.y), {
-          wx: m.x * TILE_PX_SIZE,
-          wy: m.y * TILE_PX_SIZE,
-          color: '#ef4444',
-        });
+        addAction(
+          `Move Dragon to (${m.x},${m.y}) [${s.dragonStepsLeft} left]`,
+          'MOVE_DRAGON',
+          m,
+          () => moveDragonStep(s, m.x, m.y),
+          { wx: m.x * TILE_PX_SIZE, wy: m.y * TILE_PX_SIZE, color: '#ef4444' }
+        );
       }
     } else if (s.phase === PHASES.ARROW_BONUS) {
       const targets = getArrowBonusTargets(s);
       for (const t of targets.slice(0, 12)) {
-        addAction(`Arrow ${s.arrowAction}: ${t.type} (${t.x},${t.y})`, () => resolveArrowBonus(s, t), {
-          wx: t.x * TILE_PX_SIZE,
-          wy: t.y * TILE_PX_SIZE,
-          color: '#3b82f6',
-        });
+        addAction(
+          `Arrow ${s.arrowAction}: ${t.type} (${t.x},${t.y})`,
+          'ARROW_BONUS',
+          t,
+          () => resolveArrowBonus(s, t),
+          { wx: t.x * TILE_PX_SIZE, wy: t.y * TILE_PX_SIZE, color: '#3b82f6' }
+        );
       }
-      addAction('Skip Arrow Bonus [Space]', () => resolveArrowBonus(s, { skip: true }));
+      addAction('Skip Arrow Bonus [Space]', 'ARROW_BONUS', { skip: true }, () => resolveArrowBonus(s, { skip: true }));
     } else if (s.phase === PHASES.WAGON_MOVE) {
       const targets = getWagonMoveTargets(s);
       for (const t of targets) {
-        addAction(`Move Wagon to ${t.type} (${t.x},${t.y})`, () => moveWagon(s, t), {
-          wx: t.x * TILE_PX_SIZE,
-          wy: t.y * TILE_PX_SIZE,
-          color: '#facc15',
-        });
+        addAction(
+          `Move Wagon to ${t.type} (${t.x},${t.y})`,
+          'WAGON_MOVE',
+          t,
+          () => moveWagon(s, t),
+          { wx: t.x * TILE_PX_SIZE, wy: t.y * TILE_PX_SIZE, color: '#facc15' }
+        );
       }
-      addAction('Return Wagon to Supply [Space]', () => moveWagon(s, { skip: true }));
+      addAction('Return Wagon to Supply [Space]', 'WAGON_MOVE', { skip: true }, () => moveWagon(s, { skip: true }));
     }
 
-    // Prisoner Ransom option (available during active player's turn)
-    if (s.expansions.tower && isHuman && player.score >= 3 && s.phase !== PHASES.GAME_OVER) {
+    if (s.expansions.tower && player.score >= 3 && s.phase !== PHASES.GAME_OVER && s.phase !== PHASES.DRAGON_MOVEMENT) {
       for (const other of s.players) {
         if (other.id === player.id) continue;
         if (other.prisoners.some((p) => p.ownerId === player.id)) {
-          addAction(`Ransom Prisoner from ${other.name} (-3 pts)`, () => ransomPrisoner(s, other.id));
+          addAction(`Ransom Prisoner from ${other.name} (-3 pts)`, 'RANSOM_PRISONER', { captorId: other.id }, () => ransomPrisoner(s, other.id));
         }
       }
+    }
+  }
+
+  _renderMobileDock() {
+    const dock = document.getElementById('mobile-dock');
+    if (!dock) return;
+    dock.innerHTML = '';
+    const s = this.state;
+    if (!s) return;
+
+    const activeSeat = getActiveSeatIndex(s);
+    const activeP = s.players[activeSeat] || s.players[s.currentPlayerIndex];
+
+    if (!this.isLocalPlayersTurn()) {
+      const msg = document.createElement('div');
+      msg.style.color = '#94a3b8';
+      msg.style.fontSize = '13px';
+      msg.textContent = s.phase === PHASES.GAME_OVER ? 'Match Finished!' : `Waiting for ${activeP.name}...`;
+      dock.appendChild(msg);
+      return;
+    }
+
+    if (s.phase === PHASES.PLACE_TILE) {
+      const prevCanvas = document.createElement('canvas');
+      prevCanvas.id = 'mob-preview-canvas';
+      dock.appendChild(prevCanvas);
+      this._renderActivePreview('mob-preview-canvas', 56);
+
+      const ccw = document.createElement('button');
+      ccw.className = 'btn';
+      ccw.textContent = '↺';
+      ccw.addEventListener('click', () => this.rotate(-1));
+
+      const cw = document.createElement('button');
+      cw.className = 'btn';
+      cw.textContent = '↻';
+      cw.addEventListener('click', () => this.rotate(1));
+
+      const confirm = document.createElement('button');
+      confirm.className = 'btn btn-primary';
+      confirm.textContent = '✓ Place';
+      confirm.disabled = !this.viewport.selectedGhost;
+      confirm.addEventListener('click', () => this.viewport.confirmSelectedGhost());
+
+      dock.append(ccw, cw, confirm);
+
+      const remRiver = s.remainingRiver !== undefined ? s.remainingRiver : s.riverDeck.length;
+      if (s.expansions.abbeyMayor && activeP.abbeyTile > 0 && remRiver === 0) {
+        const holes = getLegalPlacements(s, TILE_ABBEY);
+        const abBtn = document.createElement('button');
+        abBtn.className = `btn${this.abbeyMode ? ' btn-accent active' : ' btn-accent'}`;
+        abBtn.disabled = holes.length === 0;
+        abBtn.textContent = this.abbeyMode ? 'Cancel Abbey' : 'Abbey';
+        abBtn.addEventListener('click', () => {
+          this.abbeyMode = !this.abbeyMode;
+          this.refreshUI();
+        });
+        dock.appendChild(abBtn);
+      }
+      return;
+    }
+
+    // Figure / sub-phase scrollable pill buttons
+    const desktopBtns = document.querySelectorAll('#action-panel .btn');
+    desktopBtns.forEach((b) => {
+      const clone = document.createElement('button');
+      clone.className = 'btn';
+      clone.textContent = b.textContent;
+      clone.addEventListener('click', () => b.click());
+      dock.appendChild(clone);
+    });
+  }
+
+  openMobileDrawer(tab) {
+    this.activeDrawerTab = tab;
+    document.getElementById('mobile-drawer').style.display = 'flex';
+    document.getElementById('mob-drawer-title').textContent = tab.toUpperCase();
+    this._renderMobileDrawerContent(tab);
+  }
+
+  closeMobileDrawer() {
+    this.activeDrawerTab = null;
+    document.getElementById('mobile-drawer').style.display = 'none';
+  }
+
+  _renderMobileDrawerContent(tab) {
+    const body = document.getElementById('mob-drawer-body');
+    body.innerHTML = '';
+
+    if (tab === 'scores') {
+      const sb = document.getElementById('scoreboard').cloneNode(true);
+      sb.style.maxHeight = 'none';
+      body.appendChild(sb);
+    } else if (tab === 'log') {
+      const log = document.getElementById('event-log').cloneNode(true);
+      log.style.maxHeight = '55dvh';
+      body.appendChild(log);
+    } else if (tab === 'menu') {
+      if (this.isMultiplayer && this.mp.roomCode) {
+        const invBtn = document.createElement('button');
+        invBtn.className = 'btn btn-accent';
+        invBtn.textContent = `Share / Copy Room Link (${this.mp.roomCode})`;
+        invBtn.addEventListener('click', () => this._shareOrCopyUrl(this.mp.getInviteUrl(false), ''));
+        body.appendChild(invBtn);
+      }
+
+      const glowBtn = document.createElement('button');
+      glowBtn.className = 'btn';
+      glowBtn.textContent = `CRT Glow: ${this.viewport.glowMode ? 'ON' : 'OFF'}`;
+      glowBtn.addEventListener('click', () => {
+        this.toggleGlow();
+        glowBtn.textContent = `CRT Glow: ${this.viewport.glowMode ? 'ON' : 'OFF'}`;
+      });
+
+      const muteBtn = document.createElement('button');
+      muteBtn.className = 'btn';
+      muteBtn.textContent = `Turn Sound: ${this.muted ? 'OFF' : 'ON'}`;
+      muteBtn.addEventListener('click', () => {
+        this.muted = !this.muted;
+        muteBtn.textContent = `Turn Sound: ${this.muted ? 'OFF' : 'ON'}`;
+      });
+
+      const helpBtn = document.createElement('button');
+      helpBtn.className = 'btn';
+      helpBtn.textContent = 'Legend & Controls';
+      helpBtn.addEventListener('click', () => {
+        this.closeMobileDrawer();
+        document.getElementById('help-modal').style.display = 'flex';
+      });
+
+      const expBtn = document.createElement('button');
+      expBtn.className = 'btn';
+      expBtn.textContent = 'Export JSON Save';
+      expBtn.addEventListener('click', () => exportStateJSON(this.state));
+
+      const exitBtn = document.createElement('button');
+      exitBtn.className = 'btn';
+      exitBtn.textContent = 'Exit to Main Menu';
+      exitBtn.addEventListener('click', () => this.exitToMenu());
+
+      body.append(glowBtn, muteBtn, helpBtn, expBtn, exitBtn);
     }
   }
 
@@ -653,14 +1229,20 @@ export class GameUI {
     const sb = document.getElementById('scoreboard');
     sb.innerHTML = '';
     const s = this.state;
+    const lobbySeats = this.isMultiplayer && this.mp.lobby ? this.mp.lobby.seats : null;
 
     for (const p of s.players) {
       const row = document.createElement('div');
       row.className = `score-row${p.id === s.currentPlayerIndex ? ' active' : ''}`;
 
+      const seatInfo = lobbySeats ? lobbySeats[p.id] : null;
+      const dotHtml = seatInfo
+        ? `<span class="presence-dot ${seatInfo.connected ? 'online' : 'offline'}" style="margin-right:4px;"></span>`
+        : '';
+
       const top = document.createElement('div');
       top.className = 'score-top';
-      top.innerHTML = `<span style="color:${p.color}">■ ${p.name}${p.isBot ? ' [AI]' : ''}</span><span>${p.score} pts</span>`;
+      top.innerHTML = `<span style="color:${p.color}">${dotHtml}■ ${p.name}${p.isBot ? ' [AI]' : ''}</span><span>${p.score} pts</span>`;
 
       const parts = [`M:${p.meeples}`];
       if (s.expansions.abbot) parts.push(`Abbot:${p.abbot}`);
@@ -700,7 +1282,7 @@ export class GameUI {
   updateHoverBar(tile, tx, ty) {
     const bar = document.getElementById('hover-bar');
     if (!tile) {
-      bar.textContent = `(${tx}, ${ty}) Empty · Drag to pan · Scroll to zoom`;
+      bar.textContent = `(${tx}, ${ty}) Empty · Drag to pan · Scroll/Pinch to zoom`;
       return;
     }
     const figs = this.state.figures.filter((f) => f.x === tx && f.y === ty);

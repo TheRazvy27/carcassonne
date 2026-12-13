@@ -1270,10 +1270,27 @@ export function deserializeState(raw) {
   }
   return {
     ...raw,
-    riverDeck: raw.riverDeck.map((id) => TILE_BY_ID[id]),
-    mainDeck: raw.mainDeck.map((id) => TILE_BY_ID[id]),
-    discardedTiles: raw.discardedTiles.map((id) => TILE_BY_ID[id]),
+    riverDeck: (raw.riverDeck || []).map((id) => TILE_BY_ID[id]).filter(Boolean),
+    mainDeck: (raw.mainDeck || []).map((id) => TILE_BY_ID[id]).filter(Boolean),
+    discardedTiles: (raw.discardedTiles || []).map((id) => TILE_BY_ID[id]).filter(Boolean),
     activeTile: raw.activeTile ? TILE_BY_ID[raw.activeTile] : null,
+    remainingRiver: raw.remainingRiver,
+    remainingMain: raw.remainingMain,
     board,
+  };
+}
+
+/**
+ * Sanitize GameState for network broadcast (REQ-MP-003):
+ * Strips future un-drawn tile IDs from mainDeck/riverDeck while keeping counts intact.
+ */
+export function sanitizeStateForNetwork(state) {
+  const serialized = serializeState(state);
+  return {
+    ...serialized,
+    riverDeck: [],
+    mainDeck: [],
+    remainingRiver: state.riverDeck.length,
+    remainingMain: state.mainDeck.length,
   };
 }

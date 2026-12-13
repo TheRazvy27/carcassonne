@@ -1,0 +1,590 @@
+#!/usr/bin/env python3
+"""
+Carcassonne ASCII — Zero-Dependency Self-Hosted LAN & Cloudflared Multiplayer Server
+Compatible with Python 3.8+ standard library only (zero pip packages).
+"""
+
+import argparse
+import http.server
+import json
+import mimetypes
+import os
+import re
+import secrets
+import shutil
+import socket
+import subprocess
+import sys
+import threading
+import time
+import urllib.parse
+
+ROOT_DIR = os.path.dirname(os.path.abspath(__file__))
+ROOM_TTL_SECONDS = 6 * 3600  # 6 hours idle expiration
+ROOM_ALPHABET = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ"  # avoids 0/O/1/I
+
+ROOMS = {}
+ROOMS_LOCK = threading.Lock()
+
+SERVER_INFO = {
+    "port": 8080,
+    "localUrl": "http://localhost:8080",
+    "lanUrl": "http://127.0.0.1:8080",
+    "publicUrl": None,
+    "serverMode": True,
+}
+
+PLAYER_COLORS = [
+    {"name": "Red", "color": "#ff4d6d", "colorIndex": 0},
+    {"name": "Blue", "color": "#38bdf8", "colorIndex": 1},
+    {"name": "Green", "color": "#4ade80", "colorIndex": 2},
+    {"name": "Yellow", "color": "#facc15", "colorIndex": 3},
+    {"name": "Purple", "color": "#e879f9", "colorIndex": 4},
+    {"name": "White", "color": "#f8fafc", "colorIndex": 5},
+]
+
+
+def detect_lan_ip():
+    """Detect local LAN IPv4 via non-transmitting UDP socket probe."""
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.settimeout(0.5)
+        s.connect(("8.8.8.8", 80))
+        ip = s.getsockname()[0]
+        s.close()
+        return ip
+    except Exception:
+        return "127.0.0.1"
+
+
+def make_room_code():
+    for _ in range(50):
+        code = "".join(secrets.choice(ROOM_ALPHABET) for _ in range(5))
+        if code not in ROOMS:
+            return code
+    return "".join(secrets.choice(ROOM_ALPHABET) for _ in range(6))
+
+
+def cleanup_expired_rooms():
+    now = time.time()
+    expired = [k for k, r in ROOMS.items() if now - r["lastActivity"] > ROOM_TTL_SECONDS]
+    for k in expired:
+        del ROOMS[k]
+
+
+def sanitize_lobby(room):
+    now = time.time()
+    seats = []
+    for s in room["seats"]:
+        connected = (now - s["lastSeen"] < 8.0) if s["lastSeen"] > 0 else False
+        seats.append({
+            "seatIndex": s["seatIndex"],
+            "name": s["name"],
+            "colorIndex": s["colorIndex"],
+            "isBot": s["isBot"],
+            "claimed": s["claimed"],
+            "connected": True if s["isBot"] else connected,
+        })
+    return {
+        "roomCode": room["roomCode"],
+        "status": room["status"],
+        "config": room["config"],
+        "seats": seats,
+        "version": room["version"],
+    }
+
+
+def find_client_in_room(room, token):
+    if not token:
+        return None
+    if token == room["hostToken"]:
+        return {"role": "host", "seatIndex": 0}
+    for s in room["seats"]:
+        if s["clientToken"] == token:
+            return {"role": "host" if s["seatIndex"] == 0 else "guest", "seatIndex": s["seatIndex"]}
+    for spec in room["spectators"]:
+        if spec["clientToken"] == token:
+            return {"role": "spectator", "seatIndex": -1}
+    return None
+
+
+class CarcassonneHandler(http.server.SimpleHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, directory=ROOT_DIR, **kwargs)
+
+    def log_message(self, format, *args):
+        # Suppress noisy polling logs for /api/rooms/*/sync
+        if args and isinstance(args[0], str) and "/sync" in args[0]:
+            return
+        super().log_message(format, *args)
+
+    def send_json(self, status, data):
+        body = json.dumps(data).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def read_json_body(self):
+        length = int(self.headers.get("Content-Length", "0"))
+        if length <= 0:
+            return {}
+        raw = self.rfile.read(length)
+        return json.loads(raw.decode("utf-8"))
+
+    def end_headers(self):
+        # Ensure .mjs and .js always serve with proper JS MIME type
+        super().end_headers()
+
+    def guess_type(self, path):
+        if path.endswith(".mjs") or path.endswith(".js"):
+            return "application/javascript; charset=utf-8"
+        if path.endswith(".css"):
+            return "text/css; charset=utf-8"
+        return super().guess_type(path)
+
+    def do_GET(self):
+        parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path
+
+        if path == "/api/server-info":
+            self.send_json(200, SERVER_INFO)
+            return
+
+        m = re.match(r"^/api/rooms/([A-Z0-9]+)/sync$", path)
+        if m:
+            self.handle_sync(m.group(1), urllib.parse.parse_qs(parsed.query))
+            return
+
+        # Serve index.html for root or /?room=CODE
+        if path == "/":
+            self.path = "/index.html"
+        super().do_GET()
+
+    def do_POST(self):
+        parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path
+
+        try:
+            body = self.read_json_body()
+        except Exception:
+            self.send_json(400, {"error": "Invalid JSON body"})
+            return
+
+        if path == "/api/rooms":
+            self.handle_create_room(body)
+            return
+
+        m = re.match(r"^/api/rooms/([A-Z0-9]+)/(join|lobby|start|action|state)$", path)
+        if not m:
+            self.send_json(404, {"error": "Endpoint not found"})
+            return
+
+        code, action_name = m.group(1), m.group(2)
+        if action_name == "join":
+            self.handle_join(code, body)
+        elif action_name == "lobby":
+            self.handle_lobby(code, body)
+        elif action_name == "start":
+            self.handle_start(code, body)
+        elif action_name == "action":
+            self.handle_action(code, body)
+        elif action_name == "state":
+            self.handle_state(code, body)
+
+    def handle_create_room(self, body):
+        host_name = str(body.get("name") or "Host").strip()[:24] or "Host"
+        with ROOMS_LOCK:
+            cleanup_expired_rooms()
+            code = make_room_code()
+            host_token = secrets.token_urlsafe(16)
+            now = time.time()
+            room = {
+                "roomCode": code,
+                "hostToken": host_token,
+                "status": "LOBBY",
+                "createdAt": now,
+                "lastActivity": now,
+                "version": 0,
+                "nextSeq": 1,
+                "lastProcessedSeq": 0,
+                "state": None,
+                "actionQueue": [],
+                "spectators": [],
+                "config": {
+                    "seed": "",
+                    "expansions": {
+                        "abbot": True,
+                        "river": False,
+                        "innsCathedrals": False,
+                        "tradersBuilders": False,
+                        "princessDragon": False,
+                        "tower": False,
+                        "abbeyMayor": False,
+                        "anniversary20": False,
+                    },
+                    "options": {
+                        "showLegalHints": True,
+                        "enableFarmers": True,
+                    },
+                },
+                "seats": [
+                    {
+                        "seatIndex": 0,
+                        "name": host_name,
+                        "colorIndex": 0,
+                        "isBot": False,
+                        "claimed": True,
+                        "clientToken": host_token,
+                        "lastSeen": now,
+                    },
+                    {
+                        "seatIndex": 1,
+                        "name": "Player 2",
+                        "colorIndex": 1,
+                        "isBot": False,
+                        "claimed": False,
+                        "clientToken": None,
+                        "lastSeen": 0,
+                    },
+                ],
+            }
+            ROOMS[code] = room
+            lobby = sanitize_lobby(room)
+
+        self.send_json(201, {
+            "roomCode": code,
+            "hostToken": host_token,
+            "clientToken": host_token,
+            "seatIndex": 0,
+            "role": "host",
+            "lobby": lobby,
+        })
+
+    def handle_join(self, code, body):
+        name = str(body.get("name") or "Guest").strip()[:24] or "Guest"
+        reconnect_token = body.get("reconnectToken")
+
+        with ROOMS_LOCK:
+            room = ROOMS.get(code)
+            if not room:
+                self.send_json(404, {"error": "Room not found"})
+                return
+
+            now = time.time()
+            room["lastActivity"] = now
+
+            # 1. Check reconnectToken
+            if reconnect_token:
+                existing = find_client_in_room(room, reconnect_token)
+                if existing:
+                    if existing["seatIndex"] >= 0:
+                        room["seats"][existing["seatIndex"]]["lastSeen"] = now
+                    else:
+                        for sp in room["spectators"]:
+                            if sp["clientToken"] == reconnect_token:
+                                sp["lastSeen"] = now
+                    self.send_json(200, {
+                        "roomCode": code,
+                        "clientToken": reconnect_token,
+                        "seatIndex": existing["seatIndex"],
+                        "role": existing["role"],
+                        "lobby": sanitize_lobby(room),
+                    })
+                    return
+
+            # 2. Assign next open human seat
+            if room["status"] == "LOBBY":
+                for seat in room["seats"]:
+                    if not seat["isBot"] and not seat["claimed"]:
+                        token = secrets.token_urlsafe(16)
+                        seat["claimed"] = True
+                        seat["name"] = name
+                        seat["clientToken"] = token
+                        seat["lastSeen"] = now
+                        self.send_json(200, {
+                            "roomCode": code,
+                            "clientToken": token,
+                            "seatIndex": seat["seatIndex"],
+                            "role": "guest",
+                            "lobby": sanitize_lobby(room),
+                        })
+                        return
+
+            # 3. Spectator fallback
+            token = secrets.token_urlsafe(16)
+            room["spectators"].append({"clientToken": token, "name": name, "lastSeen": now})
+            self.send_json(200, {
+                "roomCode": code,
+                "clientToken": token,
+                "seatIndex": -1,
+                "role": "spectator",
+                "lobby": sanitize_lobby(room),
+            })
+
+    def handle_lobby(self, code, body):
+        token = body.get("clientToken")
+        with ROOMS_LOCK:
+            room = ROOMS.get(code)
+            if not room:
+                self.send_json(404, {"error": "Room not found"})
+                return
+            caller = find_client_in_room(room, token)
+            if not caller:
+                self.send_json(403, {"error": "Unauthorized"})
+                return
+
+            room["lastActivity"] = time.time()
+
+            if caller["role"] == "host":
+                if "config" in body and isinstance(body["config"], dict):
+                    room["config"] = body["config"]
+                if "seatCount" in body:
+                    target_count = max(2, min(6, int(body["seatCount"])))
+                    while len(room["seats"]) < target_count:
+                        idx = len(room["seats"])
+                        room["seats"].append({
+                            "seatIndex": idx,
+                            "name": f"Player {idx + 1}",
+                            "colorIndex": idx,
+                            "isBot": False,
+                            "claimed": False,
+                            "clientToken": None,
+                            "lastSeen": 0,
+                        })
+                    while len(room["seats"]) > target_count:
+                        room["seats"].pop()
+                if "seatUpdate" in body and isinstance(body["seatUpdate"], dict):
+                    su = body["seatUpdate"]
+                    idx = int(su.get("seatIndex", -1))
+                    if 0 <= idx < len(room["seats"]):
+                        seat = room["seats"][idx]
+                        if "isBot" in su and idx > 0:
+                            seat["isBot"] = bool(su["isBot"])
+                            if seat["isBot"]:
+                                seat["claimed"] = False
+                                seat["clientToken"] = None
+                                if seat["name"].startswith("Player "):
+                                    seat["name"] = f"Bot {idx + 1}"
+                            else:
+                                if seat["name"].startswith("Bot "):
+                                    seat["name"] = f"Player {idx + 1}"
+                        if "name" in su:
+                            seat["name"] = str(su["name"])[:24]
+                        if "colorIndex" in su:
+                            seat["colorIndex"] = int(su["colorIndex"]) % 6
+                        if su.get("kick") and idx > 0:
+                            seat["claimed"] = False
+                            seat["clientToken"] = None
+                            seat["lastSeen"] = 0
+                            seat["name"] = f"Player {idx + 1}"
+            else:
+                # Guest can update their own name or colorIndex in lobby
+                idx = caller["seatIndex"]
+                if 0 <= idx < len(room["seats"]):
+                    seat = room["seats"][idx]
+                    if "name" in body:
+                        seat["name"] = str(body["name"])[:24]
+                    if "colorIndex" in body:
+                        seat["colorIndex"] = int(body["colorIndex"]) % 6
+
+            self.send_json(200, {"ok": True, "lobby": sanitize_lobby(room)})
+
+    def handle_start(self, code, body):
+        token = body.get("clientToken")
+        state = body.get("state")
+        with ROOMS_LOCK:
+            room = ROOMS.get(code)
+            if not room:
+                self.send_json(404, {"error": "Room not found"})
+                return
+            if token != room["hostToken"]:
+                self.send_json(403, {"error": "Only host can start match"})
+                return
+            room["status"] = "PLAYING"
+            room["state"] = state
+            room["version"] = 1
+            room["actionQueue"] = []
+            room["lastActivity"] = time.time()
+            self.send_json(200, {"ok": True, "version": room["version"], "lobby": sanitize_lobby(room)})
+
+    def handle_action(self, code, body):
+        token = body.get("clientToken")
+        action = body.get("action")
+        with ROOMS_LOCK:
+            room = ROOMS.get(code)
+            if not room:
+                self.send_json(404, {"error": "Room not found"})
+                return
+            caller = find_client_in_room(room, token)
+            if not caller or caller["seatIndex"] < 0:
+                self.send_json(403, {"error": "Only seated players can submit actions"})
+                return
+            seq = room["nextSeq"]
+            room["nextSeq"] += 1
+            room["lastActivity"] = time.time()
+            room["actionQueue"].append({
+                "seq": seq,
+                "seatIndex": caller["seatIndex"],
+                "action": action,
+                "timestamp": time.time(),
+            })
+            self.send_json(200, {"ok": True, "seq": seq})
+
+    def handle_state(self, code, body):
+        token = body.get("clientToken")
+        state = body.get("state")
+        last_seq = int(body.get("lastProcessedSeq", 0))
+        with ROOMS_LOCK:
+            room = ROOMS.get(code)
+            if not room:
+                self.send_json(404, {"error": "Room not found"})
+                return
+            if token != room["hostToken"]:
+                self.send_json(403, {"error": "Only host can publish state"})
+                return
+            room["state"] = state
+            room["version"] += 1
+            room["lastActivity"] = time.time()
+            if last_seq > room["lastProcessedSeq"]:
+                room["lastProcessedSeq"] = last_seq
+                room["actionQueue"] = [a for a in room["actionQueue"] if a["seq"] > last_seq]
+            self.send_json(200, {"ok": True, "version": room["version"]})
+
+    def handle_sync(self, code, query):
+        token = (query.get("token") or [""])[0]
+        since_version = int((query.get("sinceVersion") or ["0"])[0])
+        since_seq = int((query.get("sinceSeq") or ["0"])[0])
+
+        with ROOMS_LOCK:
+            room = ROOMS.get(code)
+            if not room:
+                self.send_json(404, {"error": "Room not found"})
+                return
+
+            now = time.time()
+            caller = find_client_in_room(room, token)
+            if caller:
+                if caller["seatIndex"] >= 0:
+                    room["seats"][caller["seatIndex"]]["lastSeen"] = now
+                else:
+                    for sp in room["spectators"]:
+                        if sp["clientToken"] == token:
+                            sp["lastSeen"] = now
+
+            changed = room["version"] > since_version
+            resp = {
+                "roomCode": code,
+                "status": room["status"],
+                "version": room["version"],
+                "changed": changed,
+                "lobby": sanitize_lobby(room),
+            }
+            if changed:
+                resp["state"] = room["state"]
+            if caller and caller["role"] == "host":
+                resp["actions"] = [a for a in room["actionQueue"] if a["seq"] > since_seq]
+
+            self.send_json(200, resp)
+
+
+def start_cloudflared(port):
+    cf_bin = shutil.which("cloudflared")
+    if not cf_bin:
+        print("\n[!] 'cloudflared' was not found in PATH.")
+        print("    Install it for free remote internet play (no account needed):")
+        print("      Windows : winget install -e --id Cloudflare.cloudflared")
+        print("      macOS   : brew install cloudflared")
+        print("      Linux   : https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/")
+        print("    Continuing in Local + LAN Wi-Fi mode...\n")
+        return None
+
+    print("[*] Starting Cloudflare Quick Tunnel...")
+    proc = subprocess.Popen(
+        [cf_bin, "tunnel", "--url", f"http://localhost:{port}"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        bufsize=1,
+    )
+
+    def reader():
+        pattern = re.compile(r"https://[a-z0-9-]+\.trycloudflare\.com")
+        for line in proc.stdout:
+            m = pattern.search(line)
+            if m and not SERVER_INFO["publicUrl"]:
+                SERVER_INFO["publicUrl"] = m.group(0)
+                print(f"\n[PUBLIC URL] {SERVER_INFO['publicUrl']}")
+                print("             Share this link with friends anywhere on the Internet!\n")
+
+    t = threading.Thread(target=reader, daemon=True)
+    t.start()
+    return proc
+
+
+def create_server(preferred_port=8080):
+    for p in range(preferred_port, preferred_port + 20):
+        try:
+            httpd = http.server.ThreadingHTTPServer(("0.0.0.0", p), CarcassonneHandler)
+            lan_ip = detect_lan_ip()
+            SERVER_INFO["port"] = p
+            SERVER_INFO["localUrl"] = f"http://localhost:{p}"
+            SERVER_INFO["lanUrl"] = f"http://{lan_ip}:{p}"
+            return httpd, p
+        except OSError:
+            continue
+    raise RuntimeError(f"Could not bind to any port in {preferred_port}..{preferred_port + 19}")
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Carcassonne ASCII Multiplayer Server")
+    parser.add_argument("--port", type=int, default=8080, help="Starting port (default: 8080)")
+    parser.add_argument("--public", action="store_true", help="Also start a cloudflared Quick Tunnel")
+    parser.add_argument("--no-browser", action="store_true", help="Do not auto-open browser")
+    args = parser.parse_args()
+
+    httpd, port = create_server(args.port)
+    lan_ip = detect_lan_ip()
+    SERVER_INFO["port"] = port
+    SERVER_INFO["localUrl"] = f"http://localhost:{port}"
+    SERVER_INFO["lanUrl"] = f"http://{lan_ip}:{port}"
+
+    print("=" * 60)
+    print("  CARCASSONNE ASCII — Cross-Platform & Multiplayer Server")
+    print("=" * 60)
+    print(f"  Local URL : {SERVER_INFO['localUrl']}")
+    print(f"  LAN URL   : {SERVER_INFO['lanUrl']}  (same Wi-Fi)")
+
+    cf_proc = None
+    if args.public:
+        cf_proc = start_cloudflared(port)
+
+    if not args.no_browser:
+        try:
+            import webbrowser
+            threading.Timer(0.6, lambda: webbrowser.open(SERVER_INFO["localUrl"])).start()
+        except Exception:
+            pass
+
+    print("\n  Press Ctrl+C to stop the server.\n")
+    try:
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        print("\nStopping server...")
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        if cf_proc:
+            cf_proc.terminate()
+            try:
+                cf_proc.wait(timeout=3)
+            except Exception:
+                cf_proc.kill()
+
+
+if __name__ == "__main__":
+    main()

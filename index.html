@@ -2,12 +2,12 @@
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Carcassonne ASCII — Hi-Res Terminal Edition</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <title>Carcassonne ASCII — Offline &amp; Self-Hosted Browser Edition</title>
   <link rel="icon" href="data:," />
   <link rel="stylesheet" href="css/terminal.css" />
 </head>
-<body class="crt-scanlines">
+<body>
   <!-- Setup Screen -->
   <div id="setup-screen" class="setup-screen">
     <div class="setup-container">
@@ -18,11 +18,56 @@
 ( (__ /    \ )   /( (__ /    \\___ \\___ \(  O )/    //    / ) _)
  \___)\_/\_/(__\_) \___)\_/\_/(____/(____/ \__/ \_)__)\_)__)(____)
         </pre>
-        <p class="subtitle">48×24 HI-RES COLORED ASCII EDITION · 201 TILES · 7 EXPANSIONS + ABBOT · OFFLINE</p>
+        <p class="subtitle">48×24 HI-RES COLORED ASCII EDITION · 201 TILES · 7 EXPANSIONS + ABBOT · CROSS-PLATFORM</p>
       </header>
 
-      <div class="setup-grid">
-        <section class="panel">
+      <!-- Mode Switcher (Local / Host Room / Join Room) -->
+      <div class="mode-switcher">
+        <button id="mode-local" class="btn btn-mode active">Local Game</button>
+        <button id="mode-host" class="btn btn-mode">Host Multiplayer Room</button>
+        <button id="mode-join" class="btn btn-mode">Join Room</button>
+      </div>
+
+      <!-- Join Room Panel -->
+      <div id="join-panel" class="panel join-panel" style="display:none;">
+        <div class="panel-title">JOIN REMOTE ROOM</div>
+        <div class="join-grid">
+          <div class="option-row">
+            <label for="input-join-code">Room Code:</label>
+            <input id="input-join-code" type="text" maxlength="8" placeholder="e.g. K7M4P" style="text-transform:uppercase;" />
+          </div>
+          <div class="option-row">
+            <label for="input-join-name">Your Name:</label>
+            <input id="input-join-name" type="text" maxlength="24" value="Guest" />
+          </div>
+          <button id="btn-join-room" class="btn btn-primary">▶ JOIN ROOM</button>
+        </div>
+        <div id="join-error" class="error-text"></div>
+      </div>
+
+      <!-- Host Name Prompt / Lobby Panel -->
+      <div id="lobby-panel" class="panel lobby-panel" style="display:none;">
+        <div class="lobby-header">
+          <div>
+            <span class="panel-title" style="border:none;margin:0;padding:0;">MULTIPLAYER LOBBY</span>
+            <span id="lobby-room-badge" class="room-badge">ROOM: -----</span>
+          </div>
+          <div class="lobby-invite-actions">
+            <button id="btn-copy-invite" class="btn btn-sm btn-accent">Copy Invite Link</button>
+            <button id="btn-copy-lan" class="btn btn-sm" style="display:none;">Copy LAN Link</button>
+          </div>
+        </div>
+        <div id="lobby-invite-url" class="invite-url-box"></div>
+        <div id="lobby-seats" class="lobby-seats"></div>
+        <div id="lobby-host-seat-controls" class="player-controls" style="margin-top:8px;">
+          <button id="btn-lobby-add-seat" class="btn btn-sm">+ Add Seat</button>
+          <button id="btn-lobby-rem-seat" class="btn btn-sm">- Remove Seat</button>
+        </div>
+      </div>
+
+      <!-- Shared Match Config (Local & Host Lobby) -->
+      <div id="setup-grid" class="setup-grid">
+        <section id="local-players-panel" class="panel">
           <div class="panel-title">PLAYERS (2–6)</div>
           <div id="player-list" class="player-list"></div>
           <div class="player-controls">
@@ -39,7 +84,7 @@
           <label class="check-row"><input id="opt-farmers" type="checkbox" checked /> Enable Farmers (End-Game Fields)</label>
         </section>
 
-        <section class="panel">
+        <section id="expansions-panel" class="panel">
           <div class="panel-title">EXPANSIONS</div>
           <div id="expansion-list" class="expansion-list"></div>
           <div id="tile-counter" class="tile-counter">Base (72) + Selected (0) = 72 tiles</div>
@@ -48,8 +93,9 @@
 
       <footer class="setup-actions">
         <button id="btn-start-game" class="btn btn-primary">▶ START NEW MATCH</button>
+        <button id="btn-leave-lobby" class="btn" style="display:none;">✕ LEAVE ROOM</button>
         <button id="btn-resume-save" class="btn btn-accent" style="display:none;">↺ RESUME AUTOSAVE</button>
-        <label class="btn" style="cursor:pointer;">
+        <label id="label-import-json" class="btn" style="cursor:pointer;">
           ↑ IMPORT JSON SAVE
           <input id="input-import-json" type="file" accept=".json,application/json" style="display:none;" />
         </label>
@@ -59,6 +105,18 @@
 
   <!-- Main Game Screen -->
   <div id="game-screen" class="game-screen" style="display:none;">
+    <!-- Mobile Compact Top Bar (<= 900px) -->
+    <div id="mobile-topbar" class="mobile-topbar">
+      <div id="mob-turn-pill" class="mob-turn-pill">Turn 1</div>
+      <div id="mob-deck-count" class="mob-deck-count">71</div>
+      <div class="mob-top-actions">
+        <button id="btn-mob-recenter" class="btn btn-sm" title="Recenter (0,0)">⌖</button>
+        <button id="btn-mob-scores" class="btn btn-sm">Scores</button>
+        <button id="btn-mob-log" class="btn btn-sm">Log</button>
+        <button id="btn-mob-menu" class="btn btn-sm">Menu</button>
+      </div>
+    </div>
+
     <main class="viewport-pane">
       <canvas id="board-canvas"></canvas>
 
@@ -66,14 +124,17 @@
         <button id="btn-zoom-in" class="btn btn-sm" title="Zoom In (+)">+</button>
         <button id="btn-zoom-out" class="btn btn-sm" title="Zoom Out (-)">-</button>
         <button id="btn-recenter" class="btn btn-sm" title="Recenter (0)">⌖ (0,0)</button>
-        <button id="btn-toggle-glow" class="btn btn-sm active" title="Toggle CRT Glow">CRT Glow: ON</button>
+        <button id="btn-toggle-glow" class="btn btn-sm" title="Toggle CRT Glow">CRT Glow: ON</button>
         <button id="btn-toggle-anim" class="btn btn-sm active" title="Toggle Ambient Animations">Anim: ON</button>
+        <button id="btn-toggle-mute" class="btn btn-sm" title="Toggle Turn Sound">Sound: ON</button>
         <button id="btn-help" class="btn btn-sm" title="Legend & Shortcuts (H)">? Help [H]</button>
       </div>
 
-      <div id="hover-bar" class="hover-bar">Hover a tile to inspect coordinates &amp; features · Drag to pan · Scroll to zoom</div>
+      <div id="mp-status-pill" class="mp-status-pill" style="display:none;">Connected</div>
+      <div id="hover-bar" class="hover-bar">Hover or tap a tile to inspect · Drag to pan · Scroll/Pinch to zoom</div>
     </main>
 
+    <!-- Desktop Sidebar (> 900px) -->
     <aside class="sidebar">
       <div class="sidebar-section">
         <div class="section-header">
@@ -114,28 +175,40 @@
         <button id="btn-new-setup" class="btn btn-sm">Menu</button>
       </div>
     </aside>
+
+    <!-- Mobile Thumb-Friendly Bottom Action Dock (<= 900px) -->
+    <div id="mobile-dock" class="mobile-dock"></div>
+
+    <!-- Mobile Slide-Up Bottom Sheet Drawer (<= 900px) -->
+    <div id="mobile-drawer" class="mobile-drawer" style="display:none;">
+      <div class="mobile-drawer-header">
+        <span id="mob-drawer-title">SCORES</span>
+        <button id="btn-close-drawer" class="btn btn-sm">✕ Close</button>
+      </div>
+      <div id="mob-drawer-body" class="mobile-drawer-body"></div>
+    </div>
   </div>
 
   <!-- Help / Legend Modal -->
   <div id="help-modal" class="modal" style="display:none;">
     <div class="modal-content">
       <div class="modal-header">
-        <span>CARCASSONNE ASCII — LEGEND &amp; SHORTCUTS</span>
+        <span>CARCASSONNE ASCII — LEGEND &amp; CONTROLS</span>
         <button id="btn-close-help" class="btn btn-sm">✕</button>
       </div>
       <div class="modal-body">
         <div class="help-grid">
           <div>
-            <h4>Keyboard Shortcuts</h4>
+            <h4>Desktop &amp; Touch Controls</h4>
             <ul>
               <li><code>R</code> / <code>Shift+R</code> — Rotate active tile CW / CCW</li>
               <li><code>1–9</code> — Select numbered figure/action slot</li>
               <li><code>Space</code> / <code>Enter</code> — Skip figure / confirm</li>
-              <li><code>WASD</code> / <code>Arrows</code> — Pan board</li>
-              <li><code>+</code> / <code>-</code> / <code>Scroll</code> — Zoom (0.25× to 2.6×)</li>
-              <li><code>A</code> — Toggle Abbey Reserve Tile mode (when available)</li>
+              <li><code>WASD</code> / <code>Arrows</code> / <code>Drag</code> — Pan board</li>
+              <li><code>+</code> / <code>-</code> / <code>Scroll</code> / <code>Pinch</code> — Zoom (0.25× to 2.6×)</li>
+              <li><strong>Touch:</strong> Tap ghost slot to preview, tap <code>✓ Place</code> or tap again to commit</li>
               <li><code>0</code> — Recenter camera on (0,0)</li>
-              <li><code>U</code> — Undo current turn before commit</li>
+              <li><code>U</code> — Undo current turn (Local mode only)</li>
               <li><code>H</code> — Toggle this help modal</li>
             </ul>
           </div>
