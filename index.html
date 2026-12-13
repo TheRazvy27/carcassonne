@@ -1,0 +1,161 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Carcassonne ASCII — Hi-Res Terminal Edition</title>
+  <link rel="icon" href="data:," />
+  <link rel="stylesheet" href="css/terminal.css" />
+</head>
+<body class="crt-scanlines">
+  <!-- Setup Screen -->
+  <div id="setup-screen" class="setup-screen">
+    <div class="setup-container">
+      <header class="setup-header">
+        <pre class="ascii-logo">
+  ___   __   ____   ___   __   ____  ____   __   __ _  __ _  ____
+ / __) / _\ (  _ \ / __) / _\ / ___)/ ___) /  \ (  ( \(  ( \(  __)
+( (__ /    \ )   /( (__ /    \\___ \\___ \(  O )/    //    / ) _)
+ \___)\_/\_/(__\_) \___)\_/\_/(____/(____/ \__/ \_)__)\_)__)(____)
+        </pre>
+        <p class="subtitle">36×18 HI-RES COLORED ASCII EDITION · 201 TILES · 7 EXPANSIONS · OFFLINE</p>
+      </header>
+
+      <div class="setup-grid">
+        <section class="panel">
+          <div class="panel-title">PLAYERS (2–6)</div>
+          <div id="player-list" class="player-list"></div>
+          <div class="player-controls">
+            <button id="btn-add-player" class="btn">+ Add Player</button>
+            <button id="btn-remove-player" class="btn">- Remove Player</button>
+          </div>
+
+          <div class="panel-title" style="margin-top: 16px;">MATCH OPTIONS</div>
+          <div class="option-row">
+            <label for="input-seed">Random Seed:</label>
+            <input id="input-seed" type="text" placeholder="Leave blank for random" />
+          </div>
+          <label class="check-row"><input id="opt-hints" type="checkbox" checked /> Show Legal Placement Hints</label>
+          <label class="check-row"><input id="opt-farmers" type="checkbox" checked /> Enable Farmers (End-Game Fields)</label>
+        </section>
+
+        <section class="panel">
+          <div class="panel-title">EXPANSIONS</div>
+          <div id="expansion-list" class="expansion-list"></div>
+          <div id="tile-counter" class="tile-counter">Base (72) + Selected (0) = 72 tiles</div>
+        </section>
+      </div>
+
+      <footer class="setup-actions">
+        <button id="btn-start-game" class="btn btn-primary">▶ START NEW MATCH</button>
+        <button id="btn-resume-save" class="btn btn-accent" style="display:none;">↺ RESUME AUTOSAVE</button>
+        <label class="btn" style="cursor:pointer;">
+          ↑ IMPORT JSON SAVE
+          <input id="input-import-json" type="file" accept=".json,application/json" style="display:none;" />
+        </label>
+      </footer>
+    </div>
+  </div>
+
+  <!-- Main Game Screen -->
+  <div id="game-screen" class="game-screen" style="display:none;">
+    <main class="viewport-pane">
+      <canvas id="board-canvas"></canvas>
+
+      <div class="viewport-toolbar">
+        <button id="btn-zoom-in" class="btn btn-sm" title="Zoom In (+)">+</button>
+        <button id="btn-zoom-out" class="btn btn-sm" title="Zoom Out (-)">-</button>
+        <button id="btn-recenter" class="btn btn-sm" title="Recenter (0)">⌖ (0,0)</button>
+        <button id="btn-toggle-glow" class="btn btn-sm active" title="Toggle CRT Glow">CRT Glow: ON</button>
+        <button id="btn-toggle-anim" class="btn btn-sm active" title="Toggle Ambient Animations">Anim: ON</button>
+        <button id="btn-help" class="btn btn-sm" title="Legend & Shortcuts (H)">? Help [H]</button>
+      </div>
+
+      <div id="hover-bar" class="hover-bar">Hover a tile to inspect coordinates &amp; features · Drag to pan · Scroll to zoom</div>
+    </main>
+
+    <aside class="sidebar">
+      <div class="sidebar-section">
+        <div class="section-header">
+          <span id="phase-badge" class="phase-badge">PLACE TILE</span>
+          <span id="deck-counter" class="deck-counter">Tiles: 71</span>
+        </div>
+        <div id="active-player-banner" class="active-player-banner"></div>
+      </div>
+
+      <div class="sidebar-section preview-section">
+        <canvas id="preview-canvas" width="240" height="240"></canvas>
+        <div class="preview-controls">
+          <button id="btn-rotate-ccw" class="btn btn-sm" title="Shift+R">↺ CCW</button>
+          <span id="rot-label" class="rot-label">0°</span>
+          <button id="btn-rotate-cw" class="btn btn-sm" title="R">↻ CW [R]</button>
+        </div>
+        <div id="tile-desc" class="tile-desc"></div>
+      </div>
+
+      <div class="sidebar-section">
+        <div class="panel-title">TURN ACTIONS</div>
+        <div id="action-panel" class="action-panel"></div>
+      </div>
+
+      <div class="sidebar-section">
+        <div class="panel-title">SCOREBOARD</div>
+        <div id="scoreboard" class="scoreboard"></div>
+      </div>
+
+      <div class="sidebar-section log-section">
+        <div class="panel-title">EVENT LOG</div>
+        <div id="event-log" class="event-log"></div>
+      </div>
+
+      <div class="sidebar-footer">
+        <button id="btn-undo" class="btn btn-sm" title="Undo turn (U)">↶ Undo [U]</button>
+        <button id="btn-export" class="btn btn-sm">↓ Export JSON</button>
+        <button id="btn-new-setup" class="btn btn-sm">Menu</button>
+      </div>
+    </aside>
+  </div>
+
+  <!-- Help / Legend Modal -->
+  <div id="help-modal" class="modal" style="display:none;">
+    <div class="modal-content">
+      <div class="modal-header">
+        <span>CARCASSONNE ASCII — LEGEND &amp; SHORTCUTS</span>
+        <button id="btn-close-help" class="btn btn-sm">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="help-grid">
+          <div>
+            <h4>Keyboard Shortcuts</h4>
+            <ul>
+              <li><code>R</code> / <code>Shift+R</code> — Rotate active tile CW / CCW</li>
+              <li><code>1–9</code> — Select numbered figure/action slot</li>
+              <li><code>Space</code> / <code>Enter</code> — Skip figure / confirm</li>
+              <li><code>WASD</code> / <code>Arrows</code> — Pan board</li>
+              <li><code>+</code> / <code>-</code> / <code>Scroll</code> — Zoom (0.35× to 2.2×)</li>
+              <li><code>0</code> — Recenter camera on (0,0)</li>
+              <li><code>U</code> — Undo current turn before commit</li>
+              <li><code>H</code> — Toggle this help modal</li>
+            </ul>
+          </div>
+          <div>
+            <h4>ASCII Tile &amp; Figure Legend</h4>
+            <ul>
+              <li><span style="color:#3fa34d">.,:;v*</span> — Field (Grass &amp; Wildflowers)</li>
+              <li><span style="color:#f4a261">.:-=x#</span> / <span style="color:#d8e2dc">:|+=H@</span> — City Rooftops &amp; Walls</li>
+              <li><span style="color:#adb5bd">.:-=+*</span> — Cobble Road</li>
+              <li><span style="color:#00b4d8">._-=~:</span> — River &amp; Reflections</li>
+              <li><span style="color:#facc15">[+]</span> / <span style="color:#e879f9">C</span> / <span style="color:#fb923c">I</span> — Monastery / Cathedral / Inn</li>
+              <li><span style="color:#93c5fd">*</span> / <span style="color:#f0abfc">W</span> <span style="color:#fde047">G</span> <span style="color:#5eead4">L</span> — Shield / Wine / Grain / Cloth</li>
+              <li><span style="color:#ef4444">V D</span> / <span style="color:#a78bfa">O</span> / <span style="color:#f472b6">P</span> / <span style="color:#6ee7b7">✦</span> — Volcano, Dragon, Portal, Princess, Fairy</li>
+              <li><span style="color:#cbd5e1">T</span> / <span style="color:#60a5fa">▲»▼«</span> — Tower Foundation / 20th Anniv. Arrow</li>
+            </ul>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script type="module" src="js/main.js"></script>
+</body>
+</html>
